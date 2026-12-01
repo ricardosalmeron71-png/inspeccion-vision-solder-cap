@@ -371,6 +371,16 @@ static void camera_frame_cb(const uvc_host_frame_t *frame, void *user_ctx)
     int overlay_x = CAM_X + (CAM_W - display_width) / 2;
     int overlay_y = CAM_Y + (CAM_H - display_height) / 2;
     size_t lcd_frame_buffer_size = get_lcd_frame_buffer_size();
+    {
+        // Recuadro guía: zona cuadrada central que ve el modelo
+        // (Edge Impulse "Fit shortest axis" recorta el centro de la imagen).
+        uint16_t lado = (display_width < display_height) ? display_width : display_height;
+        uint16_t gx = overlay_x + (display_width - lado) / 2;
+        uint16_t gy = overlay_y + (display_height - lado) / 2;
+        esp_painter_draw_rect(painter, cur_frame_buf, lcd_frame_buffer_size, gx, gy, lado, lado, 3, ESP_PAINTER_COLOR_YELLOW);
+        esp_painter_draw_string(painter, cur_frame_buf, lcd_frame_buffer_size, gx + 6, gy + lado - 22, &esp_painter_basic_font_16,
+                                ESP_PAINTER_COLOR_YELLOW, ESP_PAINTER_COLOR_TRANSPARENT, "AREA DEL MODELO - centre la pieza");
+    }
     if (current_width != display_width || current_height != display_height) {
         ESP_ERROR_CHECK(esp_painter_draw_string_format(
                             painter, cur_frame_buf, lcd_frame_buffer_size, overlay_x, overlay_y, NULL,

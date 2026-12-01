@@ -54,3 +54,6 @@ Programa: `firmware/captura_fotos.bin` (incluye la demo). Grabar en 0x0 con espt
 
 Las fotos quedan en `/fotos/` de la microSD como `clase.Lxx.dN.NNN.jpg`, en la misma resolución que ve el sistema (hasta 640x480). Si la cámara envía MJPEG sin tablas Huffman, el programa agrega las estándar para que el archivo abra en cualquier visor.
 
+## Recuadro guía (área del modelo)
+Edge Impulse con *Fit shortest axis* recorta la imagen de 640x480 a un cuadro central de 480x480 antes de clasificar. La pantalla dibuja ese cuadro en amarillo: la pieza debe quedar **dentro y centrada**. En la primera prueba, una foto `sin_sold` con la pieza pegada al borde salió como `sold_ok` con 94 % de confianza (falso OK). Las fotos guardadas en la microSD no llevan el recuadro.
+
