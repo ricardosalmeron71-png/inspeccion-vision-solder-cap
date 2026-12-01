@@ -41,3 +41,16 @@ data/
 ## Registro de capturas
 | Fecha | Lote | Operador | Clase | Cantidad | Notas |
 |-------|------|----------|-------|----------|-------|
+
+## Captura con la placa (recomendado)
+Programa: `firmware/captura_fotos.bin` (incluye la demo). Grabar en 0x0 con esptool 5.3.1.
+
+1. Insertar una microSD (FAT32, 4-32 GB) en la ranura de la placa y conectar el microscopio al USB-A.
+2. Tocar **MODO CAPTURA** (encabezado). El panel derecho muestra cuántas fotos hay por clase.
+3. Ajustar **LOTE** y **DIA** (cada toque suma 1).
+4. Colocar la pieza y tocar su clase (VACIO, SIN SOLD, SOLD OK, TAPA OK, TAPA MAL). La franja verde confirma el archivo guardado.
+5. Sacar y volver a colocar la pieza antes de la siguiente foto.
+6. **IR A DEMO** regresa a la demostración.
+
+Las fotos quedan en `/fotos/` de la microSD como `clase.Lxx.dN.NNN.jpg`, en la misma resolución que ve el sistema (hasta 640x480). Si la cámara envía MJPEG sin tablas Huffman, el programa agrega las estándar para que el archivo abra en cualquier visor.
+

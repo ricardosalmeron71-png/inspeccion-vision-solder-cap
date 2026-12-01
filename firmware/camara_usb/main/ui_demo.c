@@ -1,12 +1,19 @@
-// Interfaz de demostración: franja de estado, contadores, relé y botones táctiles
-// para simular las clases del modelo (sin modelo todavía).
+// Interfaz de demostración + modo captura de fotos para entrenamiento.
+//  - Modo DEMO: estado del ciclo, contadores, relé y botones táctiles que simulan
+//    la clase del modelo (todavía no hay modelo).
+//  - Modo CAPTURA: al tocar una clase se guarda el cuadro actual de la cámara en la
+//    microSD como /sdcard/fotos/<clase>.L<lote>.d<dia>.<num>.jpg
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <dirent.h>
+#include <errno.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
 #include "driver/gpio.h"
 #include "bsp/esp-bsp.h"
 #include "bsp/display.h"
@@ -14,17 +21,40 @@
 #include "esp_lcd_touch.h"
 #include "ui_demo.h"
 #include "fsm_c.h"
+#include "dht_std.h"
 
 static const char *TAG = "ui_demo";
 
 extern const uint16_t logo_amphenol_w, logo_amphenol_h;
 extern const uint16_t logo_amphenol[];
 
-// ---- AJUSTAR: GPIO del relé (-1 = sin relé). No usar 32, 33, 37, 38. ----
+// ---- AJUSTAR: GPIO del relé (-1 = sin relé). No usar 32, 33, 37, 38, 39-44. ----
 #define PIN_RELE          (-1)
 #define RELE_ACTIVO_ALTO  1
 
 #define FB_SIZE (BSP_LCD_H_RES * BSP_LCD_V_RES * 2)
+#define PANEL_BG 0x101010
+
+typedef struct { uint16_t x, y, w, h; const char *txt; int accion; } boton_t;
+enum { A_VACIO = CL_VACIO, A_SIN_SOLD = CL_SIN_SOLD, A_SOLD_OK = CL_SOLD_OK, A_TAPA_OK = CL_TAPA_OK,
+       A_TAPA_MAL = CL_TAPA_MAL, A_RESET = 100, A_MODO = 200, A_LOTE = 201, A_DIA = 202 };
+
+#define BW 178
+#define BH 84
+#define BX1 (PANEL_X)
+#define BX2 (PANEL_X + BW + 10)
+static const boton_t s_btn[] = {
+    {BX1, 318, BW, BH, "VACIO",     A_VACIO},
+    {BX2, 318, BW, BH, "SIN SOLD",  A_SIN_SOLD},
+    {BX1, 412, BW, BH, "SOLD OK",   A_SOLD_OK},
+    {BX2, 412, BW, BH, "TAPA OK",   A_TAPA_OK},
+    {BX1, 506, BW, BH, "TAPA MAL",  A_TAPA_MAL},
+    {BX2, 506, BW, BH, "REINICIO",  A_RESET},     // en captura: no se usa
+};
+#define NBTN (sizeof(s_btn) / sizeof(s_btn[0]))
+static const boton_t s_btn_modo = {330, 8, 210, 40, "", A_MODO};
+static const boton_t s_btn_lote = {BX1, 232, BW, 60, "", A_LOTE};
+static const boton_t s_btn_dia  = {BX2, 232, BW, 60, "", A_DIA};
 
 static esp_painter_handle_t s_painter;
 static esp_lcd_panel_handle_t s_panel;
@@ -36,26 +66,31 @@ static volatile uint32_t s_ui_ver = 1;
 static uint32_t s_fb_ver[2] = {0, 0};
 static int s_sim_class = CL_VACIO;
 
-typedef struct { uint16_t x, y, w, h; const char *txt; int accion; } boton_t;
-enum { A_VACIO = CL_VACIO, A_SIN_SOLD = CL_SIN_SOLD, A_SOLD_OK = CL_SOLD_OK, A_TAPA_OK = CL_TAPA_OK, A_TAPA_MAL = CL_TAPA_MAL, A_RESET = 100 };
-
-#define BW 178
-#define BH 88
-#define BX1 (PANEL_X)
-#define BX2 (PANEL_X + BW + 10)
-static const boton_t s_btn[] = {
-    {BX1, 318, BW, BH - 4, "VACIO",     A_VACIO},
-    {BX2, 318, BW, BH - 4, "SIN SOLD",  A_SIN_SOLD},
-    {BX1, 412, BW, BH - 4, "SOLD OK",   A_SOLD_OK},
-    {BX2, 412, BW, BH - 4, "TAPA OK",   A_TAPA_OK},
-    {BX1, 506, BW, BH - 4, "TAPA MAL",  A_TAPA_MAL},
-    {BX2, 506, BW, BH - 4, "REINICIO",  A_RESET},
-};
-#define NBTN (sizeof(s_btn) / sizeof(s_btn[0]))
+// ---- captura ----
+#define CAP_DIR  BSP_SD_MOUNT_POINT "/fotos"
+#define CAP_MAX  (1024 * 1024)
+static volatile bool s_modo_captura = false;
+static bool s_sd_ok = false;
+static int s_lote = 1, s_dia = 1;
+static int s_cnt[6];
+static char s_msg[160];
+static uint32_t s_msg_bg = 0x0050C8;
+static volatile int s_cap_req = 0;
+static volatile bool s_cap_ready = false;
+static uint8_t *s_cap_buf = NULL;
+static volatile size_t s_cap_len = 0;
+static const char *k_clase[] = {"", "vacio", "sin_sold", "sold_ok", "tapa_ok", "tapa_mal"};
 
 void ui_lock(void)   { xSemaphoreTake(s_lock, portMAX_DELAY); }
 void ui_unlock(void) { xSemaphoreGive(s_lock); }
 void ui_invalidate(void) { s_ui_ver++; }
+
+static void set_msg(uint32_t bg, const char *fmt, const char *a)
+{
+    snprintf(s_msg, sizeof(s_msg), fmt, a ? a : "");
+    s_msg_bg = bg;
+    ui_invalidate();
+}
 
 static const char *nombre_estado(int e)
 {
@@ -96,16 +131,27 @@ static void texto_centrado(uint8_t *fb, uint16_t x, uint16_t w, uint16_t y,
 {
     uint16_t tw = 0, th = 0;
     esp_painter_get_text_size(f, s, &tw, &th);
+    if (tw > w && f == &esp_painter_basic_font_24) {           // si no cabe, letra chica
+        f = &esp_painter_basic_font_16;
+        esp_painter_get_text_size(f, s, &tw, &th);
+    }
     uint16_t tx = (w > tw) ? x + (w - tw) / 2 : x;
     esp_painter_draw_string(s_painter, fb, FB_SIZE, tx, y, f, col, bg, s);
 }
 
+static void dibujar_boton(uint8_t *fb, const boton_t *b, const char *txt, uint32_t fondo)
+{
+    esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, b->x, b->y, b->w, b->h, fondo);
+    esp_painter_draw_rect(s_painter, fb, FB_SIZE, b->x, b->y, b->w, b->h, 2, 0xFFFFFF);
+    texto_centrado(fb, b->x, b->w, b->y + (b->h - 24) / 2, &esp_painter_basic_font_24, 0xFFFFFF, fondo, txt);
+}
+
 static void dibujar_ui(uint8_t *fb)
 {
+    bool cap = s_modo_captura;
     int e = fsm_c_estado();
-    uint32_t bg = color_estado(e);
 
-    // Encabezado blanco: logo + título
+    // ---- Encabezado: logo + botón de modo + título ----
     esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, 0, 0, BSP_LCD_H_RES, HEADER_H, 0xFFFFFF);
     uint16_t *px = (uint16_t *)fb;
     const uint16_t lx = 12, ly = (HEADER_H - logo_amphenol_h) / 2;
@@ -116,56 +162,80 @@ static void dibujar_ui(uint8_t *fb)
         const char *titulo = "INSPECCION DE SOLDADURA Y TAPA";
         uint16_t tw = 0, th = 0;
         esp_painter_get_text_size(&esp_painter_basic_font_24, titulo, &tw, &th);
-        uint16_t x0 = lx + logo_amphenol_w + 20;
-        uint16_t tx = (BSP_LCD_H_RES - 12 > x0 + tw) ? BSP_LCD_H_RES - 12 - tw : x0;
-        esp_painter_draw_string(s_painter, fb, FB_SIZE, tx, (HEADER_H - th) / 2, &esp_painter_basic_font_24, 0x0063A7, 0xFFFFFF, titulo);
+        esp_painter_draw_string(s_painter, fb, FB_SIZE, BSP_LCD_H_RES - 12 - tw, (HEADER_H - th) / 2,
+                                &esp_painter_basic_font_24, 0x0063A7, 0xFFFFFF, titulo);
     }
+    dibujar_boton(fb, &s_btn_modo, cap ? "IR A DEMO" : "MODO CAPTURA", cap ? 0x00A000 : 0x0063A7);
     esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, 0, HEADER_H - 4, BSP_LCD_H_RES * 82 / 100, 4, 0x0063A7);
-    esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, BSP_LCD_H_RES * 82 / 100, HEADER_H - 4, BSP_LCD_H_RES - BSP_LCD_H_RES * 82 / 100, 4, 0xFFDD18);
+    esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, BSP_LCD_H_RES * 82 / 100, HEADER_H - 4,
+                               BSP_LCD_H_RES - BSP_LCD_H_RES * 82 / 100, 4, 0xFFDD18);
 
-    // Franja de estado
-    esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, 0, HEADER_H, BSP_LCD_H_RES, UI_BAND_H - HEADER_H, bg);
-    texto_centrado(fb, 0, BSP_LCD_H_RES, HEADER_H + 6, &esp_painter_basic_font_48, 0xFFFFFF, bg, nombre_estado(e));
-    const char *sub = "";
-    if (e == 6) sub = texto_motivo(fsm_c_motivo());
-    else if (e == 2 || e == 3) sub = "PRENSA DESBLOQUEADA";
-
-    // Separación y panel derecho
-    esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, 0, UI_BAND_H, BSP_LCD_H_RES, CAM_Y - UI_BAND_H, 0x000000);
-    esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, CAM_W, CAM_Y, BSP_LCD_H_RES - CAM_W, BSP_LCD_V_RES - CAM_Y, 0x101010);
-    esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, 0, CAM_Y + CAM_H, CAM_W, BSP_LCD_V_RES - CAM_Y - CAM_H, 0x000000);
-
-    char buf[40];
-    snprintf(buf, sizeof(buf), "OK: %lu", (unsigned long)fsm_c_ok());
-    esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 4, &esp_painter_basic_font_48, 0x00E000, 0x101010, buf);
-    snprintf(buf, sizeof(buf), "NG: %lu", (unsigned long)fsm_c_ng());
-    esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 60, &esp_painter_basic_font_48, 0xFF3030, 0x101010, buf);
-    esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 124, &esp_painter_basic_font_24,
-                            fsm_c_relay() ? 0x00E000 : 0xC0C0C0, 0x101010,
-                            fsm_c_relay() ? "Rele: ON (desbloqueado)" : "Rele: OFF (bloqueado)  ");
-    esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 150, BSP_LCD_H_RES - PANEL_X, 26, 0x101010);
-    {
-        uint16_t tw = 0, th = 0;
-        const esp_painter_basic_font_t *fm = &esp_painter_basic_font_24;
-        esp_painter_get_text_size(fm, sub, &tw, &th);
-        if (tw > BSP_LCD_H_RES - PANEL_X - 4) fm = &esp_painter_basic_font_16;
-        esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 150, fm,
-                                (e == 6) ? 0xFF6060 : 0xFFDD18, 0x101010, sub);
+    // ---- Franja de estado ----
+    if (cap) {
+        esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, 0, HEADER_H, BSP_LCD_H_RES, UI_BAND_H - HEADER_H, s_msg_bg);
+        texto_centrado(fb, 0, BSP_LCD_H_RES, HEADER_H + 18, &esp_painter_basic_font_24, 0xFFFFFF, s_msg_bg, s_msg);
+    } else {
+        uint32_t bg = color_estado(e);
+        esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, 0, HEADER_H, BSP_LCD_H_RES, UI_BAND_H - HEADER_H, bg);
+        texto_centrado(fb, 0, BSP_LCD_H_RES, HEADER_H + 6, &esp_painter_basic_font_48, 0xFFFFFF, bg, nombre_estado(e));
     }
-    esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 180, &esp_painter_basic_font_16, 0xA0A0A0, 0x101010,
-                            "Simulacion (demo):");
 
-    // Botones
+    // ---- Fondo del panel derecho y bordes ----
+    esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, 0, UI_BAND_H, BSP_LCD_H_RES, CAM_Y - UI_BAND_H, 0x000000);
+    esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, CAM_W, CAM_Y, BSP_LCD_H_RES - CAM_W, BSP_LCD_V_RES - CAM_Y, PANEL_BG);
+    if (CAM_Y + CAM_H < BSP_LCD_V_RES) {
+        esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, 0, CAM_Y + CAM_H, CAM_W, BSP_LCD_V_RES - CAM_Y - CAM_H, 0x000000);
+    }
+
+    char buf[48];
+    if (!cap) {
+        snprintf(buf, sizeof(buf), "OK: %lu", (unsigned long)fsm_c_ok());
+        esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 4, &esp_painter_basic_font_48, 0x00E000, PANEL_BG, buf);
+        snprintf(buf, sizeof(buf), "NG: %lu", (unsigned long)fsm_c_ng());
+        esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 60, &esp_painter_basic_font_48, 0xFF3030, PANEL_BG, buf);
+        esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 124, &esp_painter_basic_font_24,
+                                fsm_c_relay() ? 0x00E000 : 0xC0C0C0, PANEL_BG,
+                                fsm_c_relay() ? "Rele: ON (desbloqueado)" : "Rele: OFF (bloqueado)");
+        const char *sub = "";
+        if (e == 6) sub = texto_motivo(fsm_c_motivo());
+        else if (e == 2 || e == 3) sub = "PRENSA DESBLOQUEADA";
+        texto_centrado(fb, PANEL_X, BSP_LCD_H_RES - PANEL_X - 4, CAM_Y + 150, &esp_painter_basic_font_24,
+                       (e == 6) ? 0xFF6060 : 0xFFDD18, PANEL_BG, sub);
+        esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 180, &esp_painter_basic_font_16, 0xA0A0A0, PANEL_BG,
+                                "Simulacion (demo):");
+    } else {
+        // Conteo de fotos por clase
+        esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 2, &esp_painter_basic_font_16,
+                                s_sd_ok ? 0x00E000 : 0xFF3030, PANEL_BG,
+                                s_sd_ok ? "microSD OK - fotos en /fotos" : "SIN microSD (inserte y toque modo)");
+        for (int c = 1; c <= 5; c++) {
+            snprintf(buf, sizeof(buf), "%-9s %4d", k_clase[c], s_cnt[c]);
+            esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X + (c % 2 == 1 ? 0 : 188), CAM_Y + 24 + ((c - 1) / 2) * 26,
+                                    &esp_painter_basic_font_24, 0xFFFFFF, PANEL_BG, buf);
+        }
+        snprintf(buf, sizeof(buf), "LOTE L%02d", s_lote);
+        dibujar_boton(fb, &s_btn_lote, buf, 0x505050);
+        snprintf(buf, sizeof(buf), "DIA d%d", s_dia);
+        dibujar_boton(fb, &s_btn_dia, buf, 0x505050);
+        esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 176, &esp_painter_basic_font_16, 0xFFDD18, PANEL_BG,
+                                "Toque la clase para guardar la foto:");
+    }
+
+    // ---- Botones de clase ----
     for (size_t i = 0; i < NBTN; i++) {
         const boton_t *b = &s_btn[i];
-        bool activo = (b->accion == s_sim_class);
-        uint32_t fondo = (b->accion == A_RESET) ? (e == 6 ? 0xE08000 : 0x505050) : (activo ? 0x0050C8 : 0x303030);
-        esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, b->x, b->y, b->w, b->h, fondo);
-        esp_painter_draw_rect(s_painter, fb, FB_SIZE, b->x, b->y, b->w, b->h, 2, 0xFFFFFF);
-        texto_centrado(fb, b->x, b->w, b->y + (b->h - 24) / 2, &esp_painter_basic_font_24, 0xFFFFFF, fondo, b->txt);
+        if (cap && b->accion == A_RESET) {
+            esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, b->x, b->y, b->w, b->h, PANEL_BG);
+            continue;
+        }
+        uint32_t fondo;
+        if (cap) fondo = (s_cap_req == b->accion) ? 0xE08000 : 0x303030;
+        else if (b->accion == A_RESET) fondo = (e == 6) ? 0xE08000 : 0x505050;
+        else fondo = (b->accion == s_sim_class) ? 0x0050C8 : 0x303030;
+        dibujar_boton(fb, b, b->txt, fondo);
     }
 
-    // Área de cámara cuando no hay cámara
+    // ---- Área de cámara cuando no hay cámara ----
     if (!*s_cam_connected) {
         esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, CAM_X, CAM_Y, CAM_W, CAM_H, 0x000000);
         esp_painter_draw_rect(s_painter, fb, FB_SIZE, CAM_X, CAM_Y, CAM_W, CAM_H, 2, 0x606060);
@@ -184,6 +254,109 @@ void ui_compose_if_needed(uint8_t *fb)
     }
 }
 
+// Llamada desde la tarea de la cámara con cada cuadro MJPEG crudo.
+void ui_on_camera_frame(const uint8_t *data, size_t len)
+{
+    if (s_cap_req == 0 || s_cap_ready || s_cap_buf == NULL) return;
+    if (len == 0 || len > CAP_MAX) return;
+    memcpy(s_cap_buf, data, len);
+    s_cap_len = len;
+    s_cap_ready = true;
+}
+
+// ---------------- microSD ----------------
+static void contar_fotos(void)
+{
+    memset(s_cnt, 0, sizeof(s_cnt));
+    DIR *d = opendir(CAP_DIR);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        for (int c = 1; c <= 5; c++) {
+            size_t n = strlen(k_clase[c]);
+            if (strncmp(de->d_name, k_clase[c], n) == 0 && de->d_name[n] == '.') { s_cnt[c]++; break; }
+        }
+    }
+    closedir(d);
+}
+
+static void montar_sd(void)
+{
+    if (s_sd_ok) return;
+    esp_err_t err = bsp_sdcard_mount();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "microSD no disponible: %s", esp_err_to_name(err));
+        s_sd_ok = false;
+        return;
+    }
+    mkdir(CAP_DIR, 0775);
+    s_sd_ok = true;
+    contar_fotos();
+    ESP_LOGI(TAG, "microSD montada");
+}
+
+// Busca la posición del marcador SOS (FF DA) y si existe una tabla Huffman (FF C4) antes.
+static size_t buscar_sos(const uint8_t *d, size_t n, bool *tiene_dht)
+{
+    *tiene_dht = false;
+    for (size_t i = 2; i + 3 < n;) {
+        if (d[i] != 0xFF) { i++; continue; }
+        uint8_t m = d[i + 1];
+        if (m == 0xDA) return i;
+        if (m == 0xC4) *tiene_dht = true;
+        if (m == 0xFF || m == 0x00 || (m >= 0xD0 && m <= 0xD7)) { i++; continue; }
+        size_t L = ((size_t)d[i + 2] << 8) | d[i + 3];
+        i += 2 + L;
+    }
+    return 0;
+}
+
+static void guardar_foto(void)
+{
+    int c = s_cap_req;
+    const uint8_t *d = s_cap_buf;
+    size_t n = s_cap_len;
+    if (n < 4 || d[0] != 0xFF || d[1] != 0xD8) {
+        set_msg(0xC00000, "Cuadro invalido de la camara, intente otra vez%s", NULL);
+        return;
+    }
+    bool dht = false;
+    size_t sos = buscar_sos(d, n, &dht);
+
+    char path[128];
+    int num = s_cnt[c] + 1;
+    struct stat st;
+    for (;; num++) {
+        snprintf(path, sizeof(path), CAP_DIR "/%s.L%02d.d%d.%03d.jpg", k_clase[c], s_lote, s_dia, num);
+        if (stat(path, &st) != 0) break;
+    }
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        ESP_LOGE(TAG, "No se pudo crear %s (errno %d)", path, errno);
+        s_sd_ok = false;
+        set_msg(0xC00000, "Error al escribir en la microSD%s", NULL);
+        return;
+    }
+    size_t w;
+    if (!dht && sos > 0) {   // MJPEG sin tablas Huffman: insertar las estándar
+        w = fwrite(d, 1, sos, f);
+        w += fwrite(k_dht_std, 1, sizeof(k_dht_std), f);
+        w += fwrite(d + sos, 1, n - sos, f);
+        n += sizeof(k_dht_std);
+    } else {
+        w = fwrite(d, 1, n, f);
+    }
+    fclose(f);
+    if (w != n) {
+        set_msg(0xC00000, "Error al escribir en la microSD%s", NULL);
+        return;
+    }
+    s_cnt[c]++;
+    ESP_LOGI(TAG, "Foto guardada: %s (%u bytes)", path, (unsigned)n);
+    set_msg(0x00A000, "GUARDADA: %s", path + strlen(CAP_DIR) + 1);
+}
+
+// ---------------- Relé y touch ----------------
 static void escribir_rele(bool on)
 {
 #if PIN_RELE >= 0
@@ -193,13 +366,61 @@ static void escribir_rele(bool on)
 #endif
 }
 
+static bool dentro(const boton_t *b, uint16_t x, uint16_t y)
+{
+    return x >= b->x && x < b->x + b->w && y >= b->y && y < b->y + b->h;
+}
+
 static int buscar_boton(uint16_t x, uint16_t y)
 {
+    if (dentro(&s_btn_modo, x, y)) return A_MODO;
+    if (s_modo_captura) {
+        if (dentro(&s_btn_lote, x, y)) return A_LOTE;
+        if (dentro(&s_btn_dia, x, y)) return A_DIA;
+    }
     for (size_t i = 0; i < NBTN; i++) {
-        const boton_t *b = &s_btn[i];
-        if (x >= b->x && x < b->x + b->w && y >= b->y && y < b->y + b->h) return b->accion;
+        if (dentro(&s_btn[i], x, y)) {
+            if (s_modo_captura && s_btn[i].accion == A_RESET) return -1;
+            return s_btn[i].accion;
+        }
     }
     return -1;
+}
+
+static void accion_touch(int acc)
+{
+    if (acc == A_MODO) {
+        s_modo_captura = !s_modo_captura;
+        if (s_modo_captura) {
+            montar_sd();
+            set_msg(s_sd_ok ? 0x0050C8 : 0xC00000,
+                    s_sd_ok ? "MODO CAPTURA: coloque la pieza y toque la clase%s" : "No se detecta la microSD%s", NULL);
+        }
+        ui_invalidate();
+        return;
+    }
+    if (s_modo_captura) {
+        if (acc == A_LOTE) { s_lote = (s_lote % 99) + 1; ui_invalidate(); return; }
+        if (acc == A_DIA)  { s_dia = (s_dia % 9) + 1;   ui_invalidate(); return; }
+        if (acc >= CL_VACIO && acc <= CL_TAPA_MAL) {
+            if (!*s_cam_connected) { set_msg(0xC00000, "Sin camara: conecte el microscopio%s", NULL); return; }
+            if (!s_sd_ok) { montar_sd(); }
+            if (!s_sd_ok) { set_msg(0xC00000, "No se detecta la microSD%s", NULL); return; }
+            if (s_cap_req == 0) {
+                s_cap_ready = false;
+                s_cap_req = acc;
+                set_msg(0xE08000, "Guardando foto de %s...", k_clase[acc]);
+            }
+        }
+        return;
+    }
+    if (acc == A_RESET) {
+        fsm_c_reset();
+        ui_invalidate();
+    } else if (acc >= CL_VACIO && acc <= CL_TAPA_MAL) {
+        s_sim_class = acc;
+        ui_invalidate();
+    }
 }
 
 static void ui_task(void *arg)
@@ -208,14 +429,15 @@ static void ui_task(void *arg)
     if (bsp_touch_new(NULL, &tp) != ESP_OK || tp == NULL) {
         ESP_LOGE(TAG, "No se pudo iniciar el touch");
     }
+    montar_sd();
+
     bool presionado = false;
     int last_e = -1, last_ok = -1, last_ng = -1, last_rel = -1;
-    uint32_t t_fsm = 0;
+    uint32_t t_fsm = 0, t_cap = 0;
 
     while (1) {
         uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
 
-        // Touch
         if (tp) {
             esp_lcd_touch_read_data(tp);
             esp_lcd_touch_point_data_t pt[1];
@@ -225,19 +447,30 @@ static void ui_task(void *arg)
                 presionado = true;
                 int acc = buscar_boton(pt[0].x, pt[0].y);
                 ESP_LOGI(TAG, "touch x=%u y=%u -> %d", pt[0].x, pt[0].y, acc);
-                if (acc == A_RESET) {
-                    fsm_c_reset();
-                } else if (acc > 0) {
-                    s_sim_class = acc;
+                if (acc != -1) {
+                    accion_touch(acc);
+                    if (s_cap_req) t_cap = now;
                 }
-                if (acc != -1) ui_invalidate();
             } else if (n == 0) {
                 presionado = false;
             }
         }
 
-        // Máquina de estados a ~10 cuadros/s con la clase simulada
-        if (now - t_fsm >= 100) {
+        // Foto lista para guardar
+        if (s_cap_req) {
+            if (s_cap_ready) {
+                guardar_foto();
+                s_cap_ready = false;
+                s_cap_req = 0;
+                ui_invalidate();
+            } else if (now - t_cap > 3000) {
+                s_cap_req = 0;
+                set_msg(0xC00000, "No llego imagen de la camara%s", NULL);
+            }
+        }
+
+        // Ciclo (solo en modo demo)
+        if (!s_modo_captura && now - t_fsm >= 100) {
             t_fsm = now;
             fsm_c_update(now, s_sim_class, 0.99f);
         }
@@ -250,7 +483,6 @@ static void ui_task(void *arg)
             ui_invalidate();
         }
 
-        // Sin cámara, nadie refresca la pantalla: hacerlo aquí
         if (!*s_cam_connected) {
             ui_lock();
             int i = (*s_cur_fb == s_fb[0]) ? 0 : 1;
@@ -271,11 +503,13 @@ void ui_init(esp_painter_handle_t painter, esp_lcd_panel_handle_t panel,
     s_painter = painter; s_panel = panel; s_fb[0] = fb1; s_fb[1] = fb2; s_cur_fb = cur_fb;
     s_cam_connected = camera_connected;
     s_lock = xSemaphoreCreateMutex();
+    s_cap_buf = heap_caps_malloc(CAP_MAX, MALLOC_CAP_SPIRAM);
+    snprintf(s_msg, sizeof(s_msg), "MODO CAPTURA: coloque la pieza y toque la clase");
 #if PIN_RELE >= 0
     escribir_rele(false);
     gpio_config_t io = { .pin_bit_mask = 1ULL << PIN_RELE, .mode = GPIO_MODE_OUTPUT };
     gpio_config(&io);
     escribir_rele(false);
 #endif
-    xTaskCreatePinnedToCore(ui_task, "ui_task", 6144, NULL, 4, NULL, 0);
+    xTaskCreatePinnedToCore(ui_task, "ui_task", 8192, NULL, 4, NULL, 0);
 }

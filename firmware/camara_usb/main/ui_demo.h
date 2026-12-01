@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include "esp_painter.h"
 #include "esp_lcd_panel_ops.h"
 
@@ -22,3 +23,5 @@ void ui_lock(void);
 void ui_unlock(void);
 // Marca la interfaz como cambiada (redibujar en ambos framebuffers).
 void ui_invalidate(void);
+// Entrega cada cuadro MJPEG crudo (para el modo captura).
+void ui_on_camera_frame(const uint8_t *data, size_t len);

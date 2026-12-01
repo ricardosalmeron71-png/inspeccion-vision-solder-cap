@@ -328,6 +328,7 @@ static void camera_frame_cb(const uvc_host_frame_t *frame, void *user_ctx)
     if (!camera_connected) {
         return;
     }
+    ui_on_camera_frame(frame->data, frame->data_len);
 
     uint16_t frame_width = frame->vs_format.h_res;
     uint16_t frame_height = frame->vs_format.v_res;
