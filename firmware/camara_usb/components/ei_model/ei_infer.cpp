@@ -37,3 +37,25 @@ extern "C" int ei_classify_rgb888(const uint32_t *img, float *conf, int *ms)
     if (conf) *conf = result.classification[best].value;
     return best;
 }
+
+// Memoria del modelo: intentar RAM interna (más rápida); si no cabe, PSRAM.
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+void *ei_malloc(size_t size)
+{
+    void *p = nullptr;
+    if (size >= 32 * 1024) {
+        p = heap_caps_aligned_alloc(16, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        ESP_LOGI("ei_infer", "ei_malloc %u bytes -> %s (interna libre: %u, mayor bloque: %u)", (unsigned)size,
+                 p ? "RAM interna" : "PSRAM", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    }
+    if (!p) p = heap_caps_aligned_alloc(16, size, MALLOC_CAP_DEFAULT);
+    return p;
+}
+void *ei_calloc(size_t nitems, size_t size)
+{
+    void *p = ei_malloc(nitems * size);
+    if (p) memset(p, 0, nitems * size);
+    return p;
+}
