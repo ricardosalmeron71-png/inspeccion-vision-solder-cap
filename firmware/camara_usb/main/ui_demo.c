@@ -17,6 +17,9 @@
 
 static const char *TAG = "ui_demo";
 
+extern const uint16_t logo_amphenol_w, logo_amphenol_h;
+extern const uint16_t logo_amphenol[];
+
 // ---- AJUSTAR: GPIO del relé (-1 = sin relé). No usar 32, 33, 37, 38. ----
 #define PIN_RELE          (-1)
 #define RELE_ACTIVO_ALTO  1
@@ -41,12 +44,12 @@ enum { A_VACIO = CL_VACIO, A_SIN_SOLD = CL_SIN_SOLD, A_SOLD_OK = CL_SOLD_OK, A_T
 #define BX1 (PANEL_X)
 #define BX2 (PANEL_X + BW + 10)
 static const boton_t s_btn[] = {
-    {BX1, 300, BW, BH, "VACIO",     A_VACIO},
-    {BX2, 300, BW, BH, "SIN SOLD",  A_SIN_SOLD},
-    {BX1, 398, BW, BH, "SOLD OK",   A_SOLD_OK},
-    {BX2, 398, BW, BH, "TAPA OK",   A_TAPA_OK},
-    {BX1, 496, BW, BH, "TAPA MAL",  A_TAPA_MAL},
-    {BX2, 496, BW, BH, "REINICIO",  A_RESET},
+    {BX1, 318, BW, BH - 4, "VACIO",     A_VACIO},
+    {BX2, 318, BW, BH - 4, "SIN SOLD",  A_SIN_SOLD},
+    {BX1, 412, BW, BH - 4, "SOLD OK",   A_SOLD_OK},
+    {BX2, 412, BW, BH - 4, "TAPA OK",   A_TAPA_OK},
+    {BX1, 506, BW, BH - 4, "TAPA MAL",  A_TAPA_MAL},
+    {BX2, 506, BW, BH - 4, "REINICIO",  A_RESET},
 };
 #define NBTN (sizeof(s_btn) / sizeof(s_btn[0]))
 
@@ -102,13 +105,30 @@ static void dibujar_ui(uint8_t *fb)
     int e = fsm_c_estado();
     uint32_t bg = color_estado(e);
 
+    // Encabezado blanco: logo + título
+    esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, 0, 0, BSP_LCD_H_RES, HEADER_H, 0xFFFFFF);
+    uint16_t *px = (uint16_t *)fb;
+    const uint16_t lx = 12, ly = (HEADER_H - logo_amphenol_h) / 2;
+    for (uint16_t y = 0; y < logo_amphenol_h; y++) {
+        memcpy(&px[(ly + y) * BSP_LCD_H_RES + lx], &logo_amphenol[y * logo_amphenol_w], logo_amphenol_w * 2);
+    }
+    {
+        const char *titulo = "INSPECCION DE SOLDADURA Y TAPA";
+        uint16_t tw = 0, th = 0;
+        esp_painter_get_text_size(&esp_painter_basic_font_24, titulo, &tw, &th);
+        uint16_t x0 = lx + logo_amphenol_w + 20;
+        uint16_t tx = (BSP_LCD_H_RES - 12 > x0 + tw) ? BSP_LCD_H_RES - 12 - tw : x0;
+        esp_painter_draw_string(s_painter, fb, FB_SIZE, tx, (HEADER_H - th) / 2, &esp_painter_basic_font_24, 0x0063A7, 0xFFFFFF, titulo);
+    }
+    esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, 0, HEADER_H - 4, BSP_LCD_H_RES * 82 / 100, 4, 0x0063A7);
+    esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, BSP_LCD_H_RES * 82 / 100, HEADER_H - 4, BSP_LCD_H_RES - BSP_LCD_H_RES * 82 / 100, 4, 0xFFDD18);
+
     // Franja de estado
-    esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, 0, 0, BSP_LCD_H_RES, UI_BAND_H, bg);
-    texto_centrado(fb, 0, BSP_LCD_H_RES, 8, &esp_painter_basic_font_48, 0xFFFFFF, bg, nombre_estado(e));
+    esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, 0, HEADER_H, BSP_LCD_H_RES, UI_BAND_H - HEADER_H, bg);
+    texto_centrado(fb, 0, BSP_LCD_H_RES, HEADER_H + 6, &esp_painter_basic_font_48, 0xFFFFFF, bg, nombre_estado(e));
     const char *sub = "";
     if (e == 6) sub = texto_motivo(fsm_c_motivo());
     else if (e == 2 || e == 3) sub = "PRENSA DESBLOQUEADA";
-    texto_centrado(fb, 0, BSP_LCD_H_RES, 64, &esp_painter_basic_font_24, 0xFFFFFF, bg, sub);
 
     // Separación y panel derecho
     esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, 0, UI_BAND_H, BSP_LCD_H_RES, CAM_Y - UI_BAND_H, 0x000000);
@@ -123,7 +143,16 @@ static void dibujar_ui(uint8_t *fb)
     esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 124, &esp_painter_basic_font_24,
                             fsm_c_relay() ? 0x00E000 : 0xC0C0C0, 0x101010,
                             fsm_c_relay() ? "Rele: ON (desbloqueado)" : "Rele: OFF (bloqueado)  ");
-    esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 160, &esp_painter_basic_font_16, 0xA0A0A0, 0x101010,
+    esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 150, BSP_LCD_H_RES - PANEL_X, 26, 0x101010);
+    {
+        uint16_t tw = 0, th = 0;
+        const esp_painter_basic_font_t *fm = &esp_painter_basic_font_24;
+        esp_painter_get_text_size(fm, sub, &tw, &th);
+        if (tw > BSP_LCD_H_RES - PANEL_X - 4) fm = &esp_painter_basic_font_16;
+        esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 150, fm,
+                                (e == 6) ? 0xFF6060 : 0xFFDD18, 0x101010, sub);
+    }
+    esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 180, &esp_painter_basic_font_16, 0xA0A0A0, 0x101010,
                             "Simulacion (demo):");
 
     // Botones

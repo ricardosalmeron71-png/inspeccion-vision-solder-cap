@@ -5,9 +5,10 @@
 #include "esp_lcd_panel_ops.h"
 
 // Distribución de la pantalla 1024x600
-#define UI_BAND_H     100      // franja de estado arriba
+#define HEADER_H      56       // encabezado con logo
+#define UI_BAND_H     116      // fin de la franja de estado (56..116)
 #define CAM_X         0
-#define CAM_Y         110
+#define CAM_Y         120
 #define CAM_W         640
 #define CAM_H         480
 #define PANEL_X       652
