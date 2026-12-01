@@ -361,6 +361,9 @@ static void camera_frame_cb(const uvc_host_frame_t *frame, void *user_ctx)
         return;
     }
 
+    if (display_need_copy) {
+        ui_on_decoded_frame((const uint16_t *)decoded_frame_buf, display_width, display_height, get_decoded_frame_stride_pixels());
+    }
     ui_lock();
     if (display_need_copy) {
         copy_decoded_frame_to_back_buffer((uint16_t *)cur_frame_buf, (uint16_t *)decoded_frame_buf);

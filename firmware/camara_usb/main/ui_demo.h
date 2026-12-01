@@ -25,3 +25,5 @@ void ui_unlock(void);
 void ui_invalidate(void);
 // Entrega cada cuadro MJPEG crudo (para el modo captura).
 void ui_on_camera_frame(const uint8_t *data, size_t len);
+// Entrega cada cuadro ya decodificado (RGB565) para el modelo.
+void ui_on_decoded_frame(const uint16_t *img, int w, int h, int stride);

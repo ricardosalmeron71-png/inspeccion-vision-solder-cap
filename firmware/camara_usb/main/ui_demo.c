@@ -22,6 +22,7 @@
 #include "ui_demo.h"
 #include "fsm_c.h"
 #include "dht_std.h"
+#include "ei_infer.h"
 
 static const char *TAG = "ui_demo";
 
@@ -69,7 +70,21 @@ static int s_sim_class = CL_VACIO;
 // ---- captura ----
 #define CAP_DIR  BSP_SD_MOUNT_POINT "/fotos"
 #define CAP_MAX  (1024 * 1024)
-static volatile bool s_modo_captura = false;
+enum { MODO_AUTO = 0, MODO_SIM = 1, MODO_CAP = 2 };
+static volatile int s_modo = MODO_AUTO;
+#define s_modo_captura (s_modo == MODO_CAP)
+
+// ---- modelo (Edge Impulse) ----
+static uint32_t *s_ei_in = NULL;            // 160x160 RGB888 empaquetado
+static volatile bool s_ei_busy = false;
+static SemaphoreHandle_t s_ei_sem;
+static volatile int s_ei_cls = CL_NINGUNA;  // clase (CL_*) del último cuadro
+static volatile int s_ei_idx = -1;          // índice en el modelo
+static volatile float s_ei_conf = 0;
+static volatile int s_ei_ms = 0;
+static volatile uint32_t s_ei_seq = 0;
+static bool s_ei_tiene_vacio = false;
+#define UMBRAL_CONF 0.85f
 static bool s_sd_ok = false;
 static int s_lote = 1, s_dia = 1;
 static int s_cnt[6];
@@ -165,7 +180,11 @@ static void dibujar_ui(uint8_t *fb)
         esp_painter_draw_string(s_painter, fb, FB_SIZE, BSP_LCD_H_RES - 12 - tw, (HEADER_H - th) / 2,
                                 &esp_painter_basic_font_24, 0x0063A7, 0xFFFFFF, titulo);
     }
-    dibujar_boton(fb, &s_btn_modo, cap ? "IR A DEMO" : "MODO CAPTURA", cap ? 0x00A000 : 0x0063A7);
+    {
+        const char *tm = (s_modo == MODO_AUTO) ? "MODO: AUTO" : (s_modo == MODO_SIM) ? "MODO: SIMULACION" : "MODO: CAPTURA";
+        uint32_t cm = (s_modo == MODO_AUTO) ? 0x00A000 : (s_modo == MODO_SIM) ? 0x0063A7 : 0xE08000;
+        dibujar_boton(fb, &s_btn_modo, tm, cm);
+    }
     esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, 0, HEADER_H - 4, BSP_LCD_H_RES * 82 / 100, 4, 0x0063A7);
     esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, BSP_LCD_H_RES * 82 / 100, HEADER_H - 4,
                                BSP_LCD_H_RES - BSP_LCD_H_RES * 82 / 100, 4, 0xFFDD18);
@@ -174,6 +193,16 @@ static void dibujar_ui(uint8_t *fb)
     if (cap) {
         esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, 0, HEADER_H, BSP_LCD_H_RES, UI_BAND_H - HEADER_H, s_msg_bg);
         texto_centrado(fb, 0, BSP_LCD_H_RES, HEADER_H + 18, &esp_painter_basic_font_24, 0xFFFFFF, s_msg_bg, s_msg);
+    } else if (s_modo == MODO_AUTO && !s_ei_tiene_vacio) {
+        // Modelo sin clase "vacio": inspección directa cuadro a cuadro (sin ciclo)
+        const char *txt; uint32_t bg;
+        if (!*s_cam_connected) { txt = "SIN CAMARA"; bg = 0x404040; }
+        else if (s_ei_conf < UMBRAL_CONF) { txt = "INCIERTO"; bg = 0x404040; }
+        else if (s_ei_cls == CL_SOLD_OK) { txt = "SOLDADURA OK"; bg = 0x00A000; }
+        else if (s_ei_cls == CL_SIN_SOLD) { txt = "SIN SOLDADURA"; bg = 0xC00000; }
+        else { txt = ei_label(s_ei_idx); bg = 0x0050C8; }
+        esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, 0, HEADER_H, BSP_LCD_H_RES, UI_BAND_H - HEADER_H, bg);
+        texto_centrado(fb, 0, BSP_LCD_H_RES, HEADER_H + 6, &esp_painter_basic_font_48, 0xFFFFFF, bg, txt);
     } else {
         uint32_t bg = color_estado(e);
         esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, 0, HEADER_H, BSP_LCD_H_RES, UI_BAND_H - HEADER_H, bg);
@@ -201,8 +230,15 @@ static void dibujar_ui(uint8_t *fb)
         else if (e == 2 || e == 3) sub = "PRENSA DESBLOQUEADA";
         texto_centrado(fb, PANEL_X, BSP_LCD_H_RES - PANEL_X - 4, CAM_Y + 150, &esp_painter_basic_font_24,
                        (e == 6) ? 0xFF6060 : 0xFFDD18, PANEL_BG, sub);
-        esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 180, &esp_painter_basic_font_16, 0xA0A0A0, PANEL_BG,
-                                "Simulacion (demo):");
+        if (s_modo == MODO_AUTO) {
+            snprintf(buf, sizeof(buf), "Modelo: %s %d%% (%d ms)", s_ei_idx >= 0 ? ei_label(s_ei_idx) : "-",
+                     (int)(s_ei_conf * 100 + 0.5f), s_ei_ms);
+            esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 180, &esp_painter_basic_font_16,
+                                    s_ei_conf >= UMBRAL_CONF ? 0x00E000 : 0xFFDD18, PANEL_BG, buf);
+        } else {
+            esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 180, &esp_painter_basic_font_16, 0xA0A0A0, PANEL_BG,
+                                    "Simulacion (demo):");
+        }
     } else {
         // Conteo de fotos por clase
         esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 2, &esp_painter_basic_font_16,
@@ -231,6 +267,7 @@ static void dibujar_ui(uint8_t *fb)
         uint32_t fondo;
         if (cap) fondo = (s_cap_req == b->accion) ? 0xE08000 : 0x303030;
         else if (b->accion == A_RESET) fondo = (e == 6) ? 0xE08000 : 0x505050;
+        else if (s_modo == MODO_AUTO) fondo = (b->accion == s_ei_cls && s_ei_conf >= UMBRAL_CONF) ? 0x006030 : 0x181818;
         else fondo = (b->accion == s_sim_class) ? 0x0050C8 : 0x303030;
         dibujar_boton(fb, b, b->txt, fondo);
     }
@@ -390,7 +427,7 @@ static int buscar_boton(uint16_t x, uint16_t y)
 static void accion_touch(int acc)
 {
     if (acc == A_MODO) {
-        s_modo_captura = !s_modo_captura;
+        s_modo = (s_modo + 1) % 3;
         if (s_modo_captura) {
             montar_sd();
             set_msg(s_sd_ok ? 0x0050C8 : 0xC00000,
@@ -417,7 +454,7 @@ static void accion_touch(int acc)
     if (acc == A_RESET) {
         fsm_c_reset();
         ui_invalidate();
-    } else if (acc >= CL_VACIO && acc <= CL_TAPA_MAL) {
+    } else if (acc >= CL_VACIO && acc <= CL_TAPA_MAL && s_modo == MODO_SIM) {
         s_sim_class = acc;
         ui_invalidate();
     }
@@ -470,9 +507,19 @@ static void ui_task(void *arg)
         }
 
         // Ciclo (solo en modo demo)
-        if (!s_modo_captura && now - t_fsm >= 100) {
+        if (s_modo == MODO_SIM && now - t_fsm >= 100) {
             t_fsm = now;
             fsm_c_update(now, s_sim_class, 0.99f);
+        } else if (s_modo == MODO_AUTO) {
+            static uint32_t seq_ant = 0;
+            if (s_ei_seq != seq_ant) {
+                seq_ant = s_ei_seq;
+                if (s_ei_tiene_vacio) fsm_c_update(now, s_ei_cls, s_ei_conf);
+                ui_invalidate();
+            } else if (now - t_fsm >= 100) {
+                t_fsm = now;
+                fsm_c_tick(now);
+            }
         }
 
         int e = fsm_c_estado(), ok = (int)fsm_c_ok(), ng = (int)fsm_c_ng(), rel = fsm_c_relay();
@@ -497,6 +544,55 @@ static void ui_task(void *arg)
     }
 }
 
+static int clase_por_nombre(const char *n)
+{
+    for (int c = 1; c <= 5; c++) if (strcmp(n, k_clase[c]) == 0) return c;
+    return CL_NINGUNA;
+}
+
+// Desde la tarea de la cámara: recorta el cuadro central y lo escala a 160x160.
+void ui_on_decoded_frame(const uint16_t *img, int w, int h, int stride)
+{
+    if (s_ei_in == NULL || s_ei_busy || s_modo != MODO_AUTO) return;
+    int lado = (w < h) ? w : h;
+    int x0 = (w - lado) / 2, y0 = (h - lado) / 2;
+    for (int y = 0; y < EI_IN_H; y++) {
+        const uint16_t *fila = img + (size_t)(y0 + y * lado / EI_IN_H) * stride + x0;
+        for (int x = 0; x < EI_IN_W; x++) {
+            uint16_t p = fila[x * lado / EI_IN_W];
+            uint32_t r = (p >> 11) & 0x1F, g = (p >> 5) & 0x3F, b = p & 0x1F;
+            r = (r << 3) | (r >> 2); g = (g << 2) | (g >> 4); b = (b << 3) | (b >> 2);
+            s_ei_in[y * EI_IN_W + x] = (r << 16) | (g << 8) | b;
+        }
+    }
+    s_ei_busy = true;
+    xSemaphoreGive(s_ei_sem);
+}
+
+static void ei_task(void *arg)
+{
+    for (int i = 0; i < ei_label_count(); i++) {
+        ESP_LOGI(TAG, "Modelo clase %d: %s", i, ei_label(i));
+        if (strcmp(ei_label(i), "vacio") == 0) s_ei_tiene_vacio = true;
+    }
+    while (1) {
+        xSemaphoreTake(s_ei_sem, portMAX_DELAY);
+        float conf = 0; int ms = 0;
+        int idx = ei_classify_rgb888(s_ei_in, &conf, &ms);
+        if (idx >= 0) {
+            s_ei_idx = idx;
+            s_ei_cls = clase_por_nombre(ei_label(idx));
+            s_ei_conf = conf;
+            s_ei_ms = ms;
+            s_ei_seq++;
+            ESP_LOGI(TAG, "modelo: %s %.2f (%d ms)", ei_label(idx), conf, ms);
+        } else {
+            ESP_LOGE(TAG, "Error en la inferencia");
+        }
+        s_ei_busy = false;
+    }
+}
+
 void ui_init(esp_painter_handle_t painter, esp_lcd_panel_handle_t panel,
              uint8_t *fb1, uint8_t *fb2, uint8_t **cur_fb, volatile bool *camera_connected)
 {
@@ -512,4 +608,7 @@ void ui_init(esp_painter_handle_t painter, esp_lcd_panel_handle_t panel,
     escribir_rele(false);
 #endif
     xTaskCreatePinnedToCore(ui_task, "ui_task", 8192, NULL, 4, NULL, 0);
+    s_ei_sem = xSemaphoreCreateBinary();
+    s_ei_in = heap_caps_malloc(EI_IN_W * EI_IN_H * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
+    xTaskCreatePinnedToCore(ei_task, "ei_task", 16384, NULL, 3, NULL, 1);
 }
