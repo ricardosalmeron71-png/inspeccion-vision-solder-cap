@@ -1,0 +1,23 @@
+#pragma once
+#include <stdint.h>
+#include <stdbool.h>
+#include "esp_painter.h"
+#include "esp_lcd_panel_ops.h"
+
+// Distribución de la pantalla 1024x600
+#define UI_BAND_H     100      // franja de estado arriba
+#define CAM_X         0
+#define CAM_Y         110
+#define CAM_W         640
+#define CAM_H         480
+#define PANEL_X       652
+
+void ui_init(esp_painter_handle_t painter, esp_lcd_panel_handle_t panel,
+             uint8_t *fb1, uint8_t *fb2, uint8_t **cur_fb, volatile bool *camera_connected);
+// Dibuja la interfaz (franja + panel derecho) sobre un framebuffer si quedó desactualizado.
+void ui_compose_if_needed(uint8_t *fb);
+// Bloqueo compartido para componer y enviar framebuffers (cámara y UI).
+void ui_lock(void);
+void ui_unlock(void);
+// Marca la interfaz como cambiada (redibujar en ambos framebuffers).
+void ui_invalidate(void);

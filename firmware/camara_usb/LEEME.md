@@ -10,3 +10,9 @@ Compilado con **ESP-IDF v5.5.5** (la v5.5.1 no soporta chips rev 3.x).
 Binario listo: `../camara_usb_prueba.bin`, grabar en 0x0 con esptool 5.3.1.
 
 Limitación: solo acepta cámaras que envían MJPEG; la resolución se limita a 1024x600 (no escala).
+
+## Demo con touch (`../demo_camara_touch.bin`)
+- Imagen de la cámara a la izquierda (área 640x480), franja de estado arriba, contadores y relé a la derecha.
+- Botones táctiles: VACIO, SIN SOLD, SOLD OK, TAPA OK, TAPA MAL (simulan la clase que daría el modelo) y REINICIO (supervisor).
+- La lógica es la misma `InspectionFSM` probada en PC y en la placa (`main/fsm_c.cpp` la expone a C).
+- `PIN_RELE` en `main/ui_demo.c` (-1 = sin relé).

@@ -30,6 +30,7 @@
 #include "iot_button.h"
 #include "button_gpio.h"
 #include "app_uvc.h"
+#include "ui_demo.h"
 
 static const char *TAG = "uvc_camera_lcd_demo";
 /****************** configure the example working mode *******************************/
@@ -63,8 +64,8 @@ static volatile bool camera_connected                   = false;
 
 #ifdef CONFIG_IDF_TARGET_ESP32P4
 static jpeg_decoder_handle_t jpeg_decoder               = NULL;
-#define DEMO_UVC_EFFECTIVE_MAX_WIDTH                    BSP_LCD_H_RES // The P4 JPEG decoder does not support scaled output
-#define DEMO_UVC_EFFECTIVE_MAX_HEIGHT                   BSP_LCD_V_RES
+#define DEMO_UVC_EFFECTIVE_MAX_WIDTH                    CAM_W // El decodificador JPEG del P4 no escala: limitar al área de cámara
+#define DEMO_UVC_EFFECTIVE_MAX_HEIGHT                   CAM_H
 #elif defined(BSP_BOARD_ESP32_S3_LCD_EV_BOARD)
 #define DEMO_UVC_EFFECTIVE_MAX_WIDTH                    DEMO_UVC_MAX_WIDTH
 #define DEMO_UVC_EFFECTIVE_MAX_HEIGHT                   DEMO_UVC_MAX_HEIGHT
@@ -99,10 +100,8 @@ static void draw_waiting_for_camera_screen_to_buffer(uint8_t *frame_buf)
 
 static void draw_waiting_for_camera_screen(void)
 {
-    draw_waiting_for_camera_screen_to_buffer(rgb_frame_buf1);
-    draw_waiting_for_camera_screen_to_buffer(rgb_frame_buf2);
-    esp_lcd_panel_draw_bitmap(panel_handle, 0, 0, BSP_LCD_H_RES, BSP_LCD_V_RES, rgb_frame_buf1);
-    cur_frame_buf = rgb_frame_buf2;
+    // La interfaz de demostración dibuja el aviso de "esperando cámara".
+    ui_invalidate();
 }
 
 static int esp_jpeg_decoder_one_picture(uint8_t *input_buf, int len, uint8_t *output_buf)
@@ -237,8 +236,8 @@ static bool ensure_decoded_frame_buffer(size_t required_size)
 
 static void copy_decoded_frame_to_back_buffer(uint16_t *frame_buffer, const uint16_t *decoded_buffer)
 {
-    int x_start = (BSP_LCD_H_RES - display_width) / 2;
-    int y_start = (BSP_LCD_V_RES - display_height) / 2;
+    int x_start = CAM_X + (CAM_W - display_width) / 2;
+    int y_start = CAM_Y + (CAM_H - display_height) / 2;
     size_t decoded_stride_pixels = get_decoded_frame_stride_pixels();
 
     // Copy one decoded RGB565 frame into the back buffer with LCD stride.
@@ -285,7 +284,11 @@ static void update_frame_size(uint16_t frame_width, uint16_t frame_height)
     display_height = current_height;
     current_frame_size_supported = current_width > 0 && current_height > 0;
 
-    if (current_frame_size_supported && (current_width > BSP_LCD_H_RES || current_height > BSP_LCD_V_RES)) {
+    if (current_frame_size_supported && (current_width > CAM_W || current_height > CAM_H)) {
+        ESP_LOGE(TAG, "Frame %dx%d mayor que el area de camara %dx%d", current_width, current_height, CAM_W, CAM_H);
+        current_frame_size_supported = false;
+    }
+    if (0) {
         uint32_t width_by_height = (uint32_t)current_width * BSP_LCD_V_RES / current_height;
         if (width_by_height <= BSP_LCD_H_RES) {
             display_width = align_down_to_8(width_by_height);
@@ -303,8 +306,11 @@ static void update_frame_size(uint16_t frame_width, uint16_t frame_height)
     display_need_copy = display_width != BSP_LCD_H_RES;
 #endif
     size_t lcd_frame_buffer_size = get_lcd_frame_buffer_size();
+    ui_lock();
     memset(rgb_frame_buf1, 0, lcd_frame_buffer_size);
     memset(rgb_frame_buf2, 0, lcd_frame_buffer_size);
+    ui_invalidate();
+    ui_unlock();
     if (!current_frame_size_supported) {
         ESP_LOGE(TAG, "Unsupported camera frame size: %d*%d", current_width, current_height);
         return;
@@ -354,13 +360,15 @@ static void camera_frame_cb(const uvc_host_frame_t *frame, void *user_ctx)
         return;
     }
 
+    ui_lock();
     if (display_need_copy) {
         copy_decoded_frame_to_back_buffer((uint16_t *)cur_frame_buf, (uint16_t *)decoded_frame_buf);
     }
+    ui_compose_if_needed(cur_frame_buf);
 
-    // Draw transparent text inside the refreshed image area so the next frame clears old glyphs.
-    int overlay_x = display_need_copy ? (BSP_LCD_H_RES - display_width) / 2 : 0;
-    int overlay_y = (BSP_LCD_V_RES - display_height) / 2;
+    // Texto transparente dentro de la imagen (el siguiente cuadro lo borra).
+    int overlay_x = CAM_X + (CAM_W - display_width) / 2;
+    int overlay_y = CAM_Y + (CAM_H - display_height) / 2;
     size_t lcd_frame_buffer_size = get_lcd_frame_buffer_size();
     if (current_width != display_width || current_height != display_height) {
         ESP_ERROR_CHECK(esp_painter_draw_string_format(
@@ -376,6 +384,7 @@ static void camera_frame_cb(const uvc_host_frame_t *frame, void *user_ctx)
     }
     esp_lcd_panel_draw_bitmap(panel_handle, 0, 0, BSP_LCD_H_RES, BSP_LCD_V_RES, cur_frame_buf);
     cur_frame_buf = (cur_frame_buf == rgb_frame_buf1) ? rgb_frame_buf2 : rgb_frame_buf1;
+    ui_unlock();
 
     int64_t current_frame_time = esp_timer_get_time();
     if (last_frame_time != 0) {
@@ -435,7 +444,9 @@ static esp_err_t _display_init(void)
         },
     };
     ESP_ERROR_CHECK(esp_painter_init(&painter_config, &painter));
-    draw_waiting_for_camera_screen();
+    memset(rgb_frame_buf1, 0, get_lcd_frame_buffer_size());
+    memset(rgb_frame_buf2, 0, get_lcd_frame_buffer_size());
+    ui_init(painter, panel_handle, rgb_frame_buf1, rgb_frame_buf2, &cur_frame_buf, &camera_connected);
     return ESP_OK;
 }
 
@@ -497,8 +508,8 @@ void app_main(void)
 
     /* Start with the LCD-sized camera resolution first if the camera exposes one. */
     const app_uvc_frame_size_t preferred_frame_size = {
-        .width = BSP_LCD_H_RES,
-        .height = BSP_LCD_V_RES,
+        .width = CAM_W,
+        .height = CAM_H,
     };
     ESP_ERROR_CHECK(app_uvc_start(&preferred_frame_size, &camera_frame_size));
 }
