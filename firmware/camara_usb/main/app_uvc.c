@@ -552,7 +552,7 @@ esp_err_t app_uvc_init(const app_uvc_config_t *config)
         goto cleanup;
     }
 
-    BaseType_t task_created = xTaskCreate(uvc_frame_task, "uvc_frame", 4096, NULL, 4, &frame_task_hdl);
+    BaseType_t task_created = xTaskCreatePinnedToCore(uvc_frame_task, "uvc_frame", 4096, NULL, 4, &frame_task_hdl, 0); // núcleo 0: cámara y pantalla
     if (task_created != pdPASS) {
         ESP_LOGE(TAG, "Create UVC frame task failed");
         ret = ESP_FAIL;

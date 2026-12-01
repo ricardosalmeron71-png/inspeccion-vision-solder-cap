@@ -575,6 +575,12 @@ static void ei_task(void *arg)
         ESP_LOGI(TAG, "Modelo clase %d: %s", i, ei_label(i));
         if (strcmp(ei_label(i), "vacio") == 0) s_ei_tiene_vacio = true;
     }
+    {   // Prueba de velocidad al arrancar (imagen gris, sin cámara)
+        for (int i = 0; i < EI_IN_W * EI_IN_H; i++) s_ei_in[i] = 0x808080;
+        float c = 0; int ms = 0;
+        int k = ei_classify_rgb888(s_ei_in, &c, &ms);
+        ESP_LOGW(TAG, "PRUEBA DE VELOCIDAD: %d ms (resultado %s %.2f)", ms, k >= 0 ? ei_label(k) : "ERROR", c);
+    }
     while (1) {
         xSemaphoreTake(s_ei_sem, portMAX_DELAY);
         float conf = 0; int ms = 0;
@@ -610,5 +616,5 @@ void ui_init(esp_painter_handle_t painter, esp_lcd_panel_handle_t panel,
     xTaskCreatePinnedToCore(ui_task, "ui_task", 8192, NULL, 4, NULL, 0);
     s_ei_sem = xSemaphoreCreateBinary();
     s_ei_in = heap_caps_malloc(EI_IN_W * EI_IN_H * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
-    xTaskCreatePinnedToCore(ei_task, "ei_task", 16384, NULL, 3, NULL, 1);
+    xTaskCreatePinnedToCore(ei_task, "ei_task", 16384, NULL, 6, NULL, 1); // núcleo 1 dedicado al modelo
 }
