@@ -71,3 +71,13 @@ loop:
 Código: ver [`firmware/`](../firmware/README.md). La máquina de estados implementa exactamente el pseudocódigo de arriba, con estas reglas adicionales probadas en PC: tras vencer el desbloqueo o tras un NG se exige **retirar la pieza** (`vacio`) antes de aceptar otra; confianza baja o parpadeo de clases nunca desbloquea; el relé solo está ON en `DESBLOQUEADO` y `EN_PRENSA`.
 
 **Pines conocidos usados por la placa (wiki):** I2C SCL=8, SDA=7; I2S 9-13 y 53; microSD 39-44; RS485 RXD=27, TXD=26; CAN RXD=21, TXD=22. La tabla de los 17 GPIO del conector de 12 pines **no aparece en la wiki**: consultar el esquemático para elegir `PIN_RELE`.
+
+## GPIO ya usados por la placa (confirmado en el Monitor Serie con 01_HelloWorld)
+| GPIO | Uso |
+|------|-----|
+| 32 | Retroiluminación de la pantalla (LEDC) |
+| 33 | Reset de la pantalla |
+| 37 / 38 | UART0 TX / RX (Monitor Serie) |
+
+No usar estos pines para el relé.
+
