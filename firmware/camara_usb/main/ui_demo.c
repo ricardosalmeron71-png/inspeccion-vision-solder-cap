@@ -98,8 +98,8 @@ static volatile float s_pos_area = 0.0f;   // fracción del recuadro con color c
 #define POS_AREA_MIN   0.04f
 #define POS_DIST_MAX   0.17f   // entrar a "bien colocada" (perno dentro de ~2/3 del círculo)
 #define POS_DIST_SALIDA 0.20f  // para salir (histéresis: no parpadea en el borde)
-#define QUIETO_MOV     0.012f  // movimiento máx. entre cuadros para considerarla quieta
-#define QUIETO_CUADROS 15      // ~0.5 s a 30 fps
+#define QUIETO_MOV     0.02f   // movimiento máx. entre cuadros para considerarla quieta
+#define QUIETO_CUADROS 3       // ~0.1 s a 30 fps (casi inmediato)
 static volatile bool s_pos_quieto = false;
 
 // ---- disparo por posición (modo AUTO): una inspección por pieza ----

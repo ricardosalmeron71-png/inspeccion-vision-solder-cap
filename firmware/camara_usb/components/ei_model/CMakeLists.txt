@@ -11,7 +11,7 @@ set(NN_SRCS ${NN}/activation_functions/esp_nn_relu_ansi.c ${NN}/basic_math/esp_n
     ${NN}/convolution/esp_nn_conv_ansi.c ${NN}/convolution/esp_nn_conv_opt.c ${NN}/convolution/esp_nn_depthwise_conv_ansi.c
     ${NN}/convolution/esp_nn_depthwise_conv_opt.c ${NN}/fully_connected/esp_nn_fully_connected_ansi.c
     ${NN}/softmax/esp_nn_softmax_ansi.c ${NN}/softmax/esp_nn_softmax_opt.c ${NN}/pooling/esp_nn_avg_pool_ansi.c
-    ${NN}/pooling/esp_nn_max_pool_ansi.c ${NN}/convolution/esp_nn_conv_esp32p4.c)
+    ${NN}/pooling/esp_nn_max_pool_ansi.c)
 file(GLOB_RECURSE MODEL_SRCS ${CMAKE_CURRENT_LIST_DIR}/tflite-model/*.cpp)
 
 idf_component_register(
@@ -22,7 +22,8 @@ idf_component_register(
 
 target_compile_definitions(${COMPONENT_LIB} PRIVATE
     EI_PORTING_ESPRESSIF=1
-    EI_CLASSIFIER_TFLITE_ENABLE_ESP_NN=0
+    EI_CLASSIFIER_TFLITE_ENABLE_ESP_NN=1
+    ESP_NN_FORCE_GENERIC=1   # kernels C optimizados (los de ensamblador P4 daban resultados erróneos)
     CONFIG_IDF_TARGET_ESP32P4=1
     TF_LITE_STATIC_MEMORY
     EIDSP_USE_CMSIS_DSP=0

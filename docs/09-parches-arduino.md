@@ -31,3 +31,13 @@ Verificado contra el código público y actual de la librería (`moononournation
 ```
 
 **Importante:** si vuelves a copiar `GFX_Library_for_Arduino` desde el ZIP de Waveshare (por ejemplo, en otra PC o tras reinstalar), hay que **reaplicar este parche**, porque el archivo del ZIP sigue siendo la versión vieja.
+
+## Parche ESP-NN (ESP-IDF, v1h)
+
+En `edge-impulse-sdk/porting/espressif/ESP-NN/include/esp_nn.h` cambiar
+`#ifdef CONFIG_IDF_TARGET_ESP32P4` por
+`#if defined(CONFIG_IDF_TARGET_ESP32P4) && !defined(ESP_NN_FORCE_GENERIC)`
+y compilar con `EI_CLASSIFIER_TFLITE_ENABLE_ESP_NN=1 ESP_NN_FORCE_GENERIC=1`.
+Usa los kernels C optimizados de ESP-NN (los de ensamblador P4 daban resultados
+erróneos). Verificado en PC: mismas probabilidades que los kernels de referencia
+y ~7x más rápido.
