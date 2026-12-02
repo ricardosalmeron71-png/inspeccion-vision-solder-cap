@@ -91,7 +91,10 @@ static bool s_ei_tiene_vacio = false;
 // 1 = solo el círculo interior (RECORTE_PX x RECORTE_PX alrededor del centro detectado).
 //     Requiere un modelo entrenado con fotos recortadas igual (docs/recortar_fotos.py).
 #define RECORTE_CENTRO 0
-#define RECORTE_PX     240
+#define RECORTE_PX     240     // tamaño inicial; luego se ajusta al tamaño del conector
+#define RECORTE_FACTOR 0.75f   // recorte = 75 % del lado del cuerpo detectado (no depende del zoom)
+#define RECORTE_MIN    96
+static volatile int s_rec_lado = RECORTE_PX;
 static volatile int s_rec_cx = 320, s_rec_cy = 240;   // centro de la pieza (px de la cámara)
 
 #define UMBRAL_CONF 0.85f
@@ -705,7 +708,7 @@ bool ui_recorte(int *cx, int *cy, int *lado)
 {
 #if RECORTE_CENTRO
     if (!s_pieza_presente) return false;
-    *cx = s_rec_cx; *cy = s_rec_cy; *lado = RECORTE_PX;
+    *cx = s_rec_cx; *cy = s_rec_cy; *lado = s_rec_lado;
     return true;
 #else
     return false;
@@ -743,7 +746,7 @@ static int mediana_hist(const uint16_t *hist, int nb, int total)
     for (int i = 0; i < nb; i++) { acc += hist[i]; if (acc * 2 >= total) return i; }
     return nb - 1;
 }
-static bool localizar_cuerpo(const uint16_t *img, int w, int h, int stride, int *pcx, int *pcy, float *parea)
+static bool localizar_cuerpo(const uint16_t *img, int w, int h, int stride, int *pcx, int *pcy, float *parea, int *plado)
 {
     static uint8_t *R, *G, *B, *M, *T;
     static int16_t *Y;
@@ -824,6 +827,12 @@ static bool localizar_cuerpo(const uint16_t *img, int w, int h, int stride, int 
     *parea = (float)n / (GW * GH);
     *pcx = (x0 + x1) * 2 + 2;
     *pcy = (y0 + y1) * 2 + 2;
+    int lc = ((x1 - x0) > (y1 - y0) ? (x1 - x0) : (y1 - y0)) * 4 + 4;   // lado del cuerpo (px)
+    int lr = (int)(lc * RECORTE_FACTOR) & ~1;
+    int lmax = (w < h) ? w : h;
+    if (lr < RECORTE_MIN) lr = RECORTE_MIN;
+    if (lr > lmax) lr = lmax;
+    *plado = lr;
     return (*parea >= 0.25f && (x1 - x0) >= 25 && (y1 - y0) >= 25);
 }
 #endif
@@ -834,7 +843,8 @@ void ui_evaluar_posicion(const uint16_t *img, int w, int h, int stride)
     {
         int lg = ((w < h) ? w : h) * 8 / 10;
         int cx = w / 2, cy = h / 2; float area = 0;
-        bool pres = localizar_cuerpo(img, w, h, stride, &cx, &cy, &area);
+        int lr = s_rec_lado;
+        bool pres = localizar_cuerpo(img, w, h, stride, &cx, &cy, &area, &lr);
         static int quietos = 0, buenos = 0;
         float rx = (float)(cx - w / 2) / lg, ry = (float)(cy - h / 2) / lg;
         if (pres) {
@@ -842,11 +852,12 @@ void ui_evaluar_posicion(const uint16_t *img, int w, int h, int stride)
             quietos = (sqrtf(mx * mx + my * my) <= QUIETO_MOV) ? (quietos < QUIETO_CUADROS ? quietos + 1 : QUIETO_CUADROS) : 0;
             s_pos_cx = rx; s_pos_cy = ry;
             s_rec_cx = cx; s_rec_cy = cy;
+            s_rec_lado = (s_rec_lado * 3 + lr) / 4 & ~1;   // suavizado
         } else {
             quietos = 0;
         }
         // Basta con que el recorte quepa en la imagen: la pieza puede estar en cualquier lugar.
-        int m = s_pos_ok ? 0 : 8, hr = RECORTE_PX / 2;
+        int m = s_pos_ok ? 0 : 8, hr = s_rec_lado / 2;
         bool ok = pres && cx >= hr - m && cx <= w - hr + m && cy >= hr - m && cy <= h - hr + m;
         if (!s_pos_ok) ok = ok && cx >= hr + 8 && cx <= w - hr - 8 && cy >= hr + 8 && cy <= h - hr - 8;
         buenos = ok ? (buenos < 3 ? buenos + 1 : 3) : 0;
@@ -1052,7 +1063,7 @@ void ui_on_decoded_frame(const uint16_t *img, int w, int h, int stride)
     }
 #if RECORTE_CENTRO
     // Solo el círculo interior (zona de soldadura), centrado donde se detectó la pieza.
-    int lado = RECORTE_PX;
+    int lado = s_rec_lado;
     int cx = s_rec_cx, cy = s_rec_cy;                    // centro del cuerpo detectado
     int x0 = cx - lado / 2, y0 = cy - lado / 2;
     if (x0 < 0) x0 = 0;

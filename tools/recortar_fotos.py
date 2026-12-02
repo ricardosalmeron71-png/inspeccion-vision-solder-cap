@@ -10,14 +10,17 @@ Uso (Windows):
 - Localiza la pieza EN CUALQUIER LUGAR de la foto, sin depender del color
   (dorado, plateado, niquel...), con o sin tapa: mismo metodo que la placa.
   Si no la encuentra (p.ej. clase vacio) recorta el centro.
-- Guarda recortes de 240x240 con el MISMO nombre (las etiquetas no cambian).
+- Guarda recortes (75 % del tamaño del conector, escalados a 240x240) con el MISMO nombre (las etiquetas no cambian).
 Sube a Edge Impulse las fotos recortadas.
 """
 import sys, os
 import numpy as np
 from PIL import Image
 
-RECORTE_PX = 240        # igual que RECORTE_PX en ui_demo.c
+RECORTE_PX = 240        # recorte si no se detecta pieza
+RECORTE_FACTOR = 0.75   # igual que en ui_demo.c: recorte = 75 % del lado del cuerpo
+RECORTE_MIN = 96
+SALIDA_PX = 240         # tamaño de las fotos recortadas guardadas
 
 
 def _tramo(pf):
@@ -62,17 +65,19 @@ def centro_pieza(img):
     ok = area >= 0.25 and (x1 - x0) >= 25 and (y1 - y0) >= 25
     w, h = img.size
     if not ok:
-        return w // 2, h // 2, area, False
-    return (x0 + x1) * 2 + 2, (y0 + y1) * 2 + 2, area, True
+        return w // 2, h // 2, RECORTE_PX, area, False
+    lc = max(x1 - x0, y1 - y0) * 4 + 4
+    lr = min(max(int(lc * RECORTE_FACTOR) & ~1, RECORTE_MIN), min(w, h))
+    return (x0 + x1) * 2 + 2, (y0 + y1) * 2 + 2, lr, area, True
 
 
 def recortar(ruta_in, ruta_out):
     img = Image.open(ruta_in).convert("RGB")
     w, h = img.size
-    cx, cy, area, ok = centro_pieza(img)
-    x0 = min(max(cx - RECORTE_PX // 2, 0), w - RECORTE_PX)
-    y0 = min(max(cy - RECORTE_PX // 2, 0), h - RECORTE_PX)
-    img.crop((x0, y0, x0 + RECORTE_PX, y0 + RECORTE_PX)).save(ruta_out, quality=95)
+    cx, cy, lr, area, ok = centro_pieza(img)
+    x0 = min(max(cx - lr // 2, 0), w - lr)
+    y0 = min(max(cy - lr // 2, 0), h - lr)
+    img.crop((x0, y0, x0 + lr, y0 + lr)).resize((SALIDA_PX, SALIDA_PX), Image.BILINEAR).save(ruta_out, quality=95)
     return ok, area
 
 
