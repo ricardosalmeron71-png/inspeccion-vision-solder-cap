@@ -4,6 +4,7 @@
 //  - Modo CAPTURA: al tocar una clase se guarda el cuadro actual de la cámara en la
 //    microSD como /sdcard/fotos/<clase>.L<lote>.d<dia>.<num>.jpg
 #include <stdio.h>
+#include <math.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <dirent.h>
@@ -85,6 +86,15 @@ static volatile int s_ei_ms = 0;
 static volatile uint32_t s_ei_seq = 0;
 static bool s_ei_tiene_vacio = false;
 #define UMBRAL_CONF 0.85f
+
+// ---- posición de la pieza (detección por color, sin modelo) ----
+// Busca el aislante color crema del conector dentro del recuadro guía y mide
+// qué tan lejos está su centro del centro del recuadro.
+static volatile bool s_pos_ok = false;
+static volatile float s_pos_dist = 1.0f;   // distancia al centro / lado del recuadro
+static volatile float s_pos_area = 0.0f;   // fracción del recuadro con color crema
+#define POS_AREA_MIN   0.03f
+#define POS_DIST_MAX   0.15f
 static bool s_sd_ok = false;
 static int s_lote = 1, s_dia = 1;
 static int s_cnt[6];
@@ -197,6 +207,7 @@ static void dibujar_ui(uint8_t *fb)
         // Modelo sin clase "vacio": inspección directa cuadro a cuadro (sin ciclo)
         const char *txt; uint32_t bg;
         if (!*s_cam_connected) { txt = "SIN CAMARA"; bg = 0x404040; }
+        else if (!s_pos_ok) { txt = "COLOQUE LA PIEZA"; bg = 0xE07000; }
         else if (s_ei_conf < UMBRAL_CONF) { txt = "INCIERTO"; bg = 0x404040; }
         else if (s_ei_cls == CL_SOLD_OK) { txt = "SOLDADURA OK"; bg = 0x00A000; }
         else if (s_ei_cls == CL_SIN_SOLD) { txt = "SIN SOLDADURA"; bg = 0xC00000; }
@@ -235,6 +246,11 @@ static void dibujar_ui(uint8_t *fb)
                      (int)(s_ei_conf * 100 + 0.5f), s_ei_ms);
             esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 180, &esp_painter_basic_font_16,
                                     s_ei_conf >= UMBRAL_CONF ? 0x00E000 : 0xFFDD18, PANEL_BG, buf);
+            if (sub[0] == 0) {
+                snprintf(buf, sizeof(buf), "Posicion: %s (d=%.2f a=%.2f)", s_pos_ok ? "OK" : "NO", s_pos_dist, s_pos_area);
+                esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 156, &esp_painter_basic_font_16,
+                                        s_pos_ok ? 0x00E000 : 0xFF8000, PANEL_BG, buf);
+            }
         } else {
             esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 180, &esp_painter_basic_font_16, 0xA0A0A0, PANEL_BG,
                                     "Simulacion (demo):");
@@ -514,7 +530,12 @@ static void ui_task(void *arg)
             static uint32_t seq_ant = 0;
             if (s_ei_seq != seq_ant) {
                 seq_ant = s_ei_seq;
-                if (s_ei_tiene_vacio) fsm_c_update(now, s_ei_cls, s_ei_conf);
+                if (s_ei_tiene_vacio) {
+                    // Sin pieza bien colocada solo se acepta "vacio"
+                    int c = s_ei_cls;
+                    if (!s_pos_ok && c != CL_VACIO) c = CL_NINGUNA;
+                    fsm_c_update(now, c, s_ei_conf);
+                }
                 ui_invalidate();
             } else if (now - t_fsm >= 100) {
                 t_fsm = now;
@@ -548,6 +569,66 @@ static int clase_por_nombre(const char *n)
 {
     for (int c = 1; c <= 5; c++) if (strcmp(n, k_clase[c]) == 0) return c;
     return CL_NINGUNA;
+}
+
+// Desde la tarea de la cámara: evalúa si la pieza está centrada.
+void ui_evaluar_posicion(const uint16_t *img, int w, int h, int stride)
+{
+    int lado = ((w < h) ? w : h) * 8 / 10;
+    int x0 = (w - lado) / 2, y0 = (h - lado) / 2;
+    uint32_t n = 0, tot = 0;
+    uint64_t sx = 0, sy = 0;
+    for (int y = 0; y < lado; y += 4) {
+        const uint16_t *fila = img + (size_t)(y0 + y) * stride + x0;
+        for (int x = 0; x < lado; x += 4) {
+            uint16_t p = fila[x];
+            int r = ((p >> 11) & 0x1F) << 3, g = ((p >> 5) & 0x3F) << 2, b = (p & 0x1F) << 3;
+            tot++;
+            // crema: claro, cálido (R > B), poco saturado (no dorado, no gris azulado)
+            // solo dentro de un círculo central (evita brillos del cuerpo dorado en las orillas)
+            int dx = x - lado / 2, dy = y - lado / 2;
+            if (dx * dx + dy * dy > (lado * 4 / 10) * (lado * 4 / 10)) continue;
+            if (r > 190 && g > 170 && (r - b) >= 15 && (r - b) <= 90) { n++; sx += x; sy += y; }
+        }
+    }
+    float area = tot ? (float)n / tot : 0;
+    float dist = 1.0f;
+    if (n > 0) {
+        float cx = (float)sx / n - lado / 2.0f, cy = (float)sy / n - lado / 2.0f;
+        dist = sqrtf(cx * cx + cy * cy) / lado;
+    }
+    static int buenos = 0;
+    bool ok = (area >= POS_AREA_MIN && dist <= POS_DIST_MAX);
+    buenos = ok ? (buenos < 3 ? buenos + 1 : 3) : 0;
+    static int64_t t_log = 0;
+    int64_t ahora = esp_timer_get_time();
+    if (ahora - t_log > 1000000) {
+        t_log = ahora;
+        ESP_LOGI(TAG, "posicion: area=%.3f dist=%.3f -> %s", area, dist, ok ? "OK" : "NO");
+    }
+    s_pos_area = area;
+    s_pos_dist = dist;
+    bool antes = s_pos_ok;
+    s_pos_ok = (buenos >= 3);
+    if (antes != s_pos_ok) ui_invalidate();
+}
+
+// Color del recuadro guía:
+//  naranja = sin pieza o mal colocada · amarillo = bien colocada (sin veredicto)
+//  verde = inspección OK · rojo = defecto detectado
+uint32_t ui_color_guia(void)
+{
+    if (!s_pos_ok) return 0xFF8000;
+    if (s_modo == MODO_AUTO && s_ei_conf >= UMBRAL_CONF) {
+        if (s_ei_cls == CL_SOLD_OK || s_ei_cls == CL_TAPA_OK) return 0x00E000;
+        if (s_ei_cls == CL_SIN_SOLD || s_ei_cls == CL_TAPA_MAL) return 0xFF2020;
+    }
+    if (s_modo == MODO_SIM) {
+        int e = fsm_c_estado();
+        if (e == 5 || e == 2) return 0x00E000;
+        if (e == 6) return 0xFF2020;
+    }
+    return 0xFFDD18;
 }
 
 // Desde la tarea de la cámara: recorta el cuadro central y lo escala a 160x160.

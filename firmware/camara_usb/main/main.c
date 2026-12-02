@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "bsp/esp-bsp.h"
@@ -362,6 +363,7 @@ static void camera_frame_cb(const uvc_host_frame_t *frame, void *user_ctx)
     }
 
     if (display_need_copy) {
+        ui_evaluar_posicion((const uint16_t *)decoded_frame_buf, display_width, display_height, get_decoded_frame_stride_pixels());
         ui_on_decoded_frame((const uint16_t *)decoded_frame_buf, display_width, display_height, get_decoded_frame_stride_pixels());
     }
     ui_lock();
@@ -375,15 +377,25 @@ static void camera_frame_cb(const uvc_host_frame_t *frame, void *user_ctx)
     int overlay_y = CAM_Y + (CAM_H - display_height) / 2;
     size_t lcd_frame_buffer_size = get_lcd_frame_buffer_size();
     {
-        // Recuadro guía: zona cuadrada central que ve el modelo
-        // (Edge Impulse "Fit shortest axis" recorta el centro de la imagen).
+        // Recuadro guía (20 % más chico que el área del modelo) + círculo central.
+        // Color: naranja = coloque la pieza, amarillo = bien colocada,
+        //        verde = inspección OK, rojo = defecto.
+        uint32_t col = ui_color_guia();
         uint16_t lado = (display_width < display_height) ? display_width : display_height;
-        lado = (lado * 8 / 10) & ~1;   // 20 % más chico: zona de colocación con margen
+        lado = (lado * 8 / 10) & ~1;
         uint16_t gx = overlay_x + (display_width - lado) / 2;
         uint16_t gy = overlay_y + (display_height - lado) / 2;
-        esp_painter_draw_rect(painter, cur_frame_buf, lcd_frame_buffer_size, gx, gy, lado, lado, 3, ESP_PAINTER_COLOR_YELLOW);
-        esp_painter_draw_string(painter, cur_frame_buf, lcd_frame_buffer_size, gx + 6, gy + lado - 22, &esp_painter_basic_font_16,
-                                ESP_PAINTER_COLOR_YELLOW, ESP_PAINTER_COLOR_TRANSPARENT, "COLOQUE LA PIEZA AQUI");
+        esp_painter_draw_rect(painter, cur_frame_buf, lcd_frame_buffer_size, gx, gy, lado, lado, 6, col);
+        int cx = gx + lado / 2, cy = gy + lado / 2, rad = lado * 18 / 100;
+        for (int a = 0; a < 360; a += 2) {
+            float ang = a * 3.14159265f / 180.0f;
+            esp_painter_draw_point(painter, cur_frame_buf, lcd_frame_buffer_size,
+                                   (uint16_t)(cx + rad * cosf(ang)), (uint16_t)(cy + rad * sinf(ang)), 2, col);
+        }
+        esp_painter_draw_line(painter, cur_frame_buf, lcd_frame_buffer_size, cx - 12, cy, cx + 12, cy, 2, col);
+        esp_painter_draw_line(painter, cur_frame_buf, lcd_frame_buffer_size, cx, cy - 12, cx, cy + 12, 2, col);
+        esp_painter_draw_string(painter, cur_frame_buf, lcd_frame_buffer_size, gx + 8, gy + lado - 24, &esp_painter_basic_font_16,
+                                col, ESP_PAINTER_COLOR_TRANSPARENT, "COLOQUE LA PIEZA AQUI");
     }
     if (current_width != display_width || current_height != display_height) {
         ESP_ERROR_CHECK(esp_painter_draw_string_format(

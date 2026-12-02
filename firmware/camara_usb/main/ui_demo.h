@@ -27,3 +27,6 @@ void ui_invalidate(void);
 void ui_on_camera_frame(const uint8_t *data, size_t len);
 // Entrega cada cuadro ya decodificado (RGB565) para el modelo.
 void ui_on_decoded_frame(const uint16_t *img, int w, int h, int stride);
+// Detección de posición de la pieza y color del recuadro guía.
+void ui_evaluar_posicion(const uint16_t *img, int w, int h, int stride);
+uint32_t ui_color_guia(void);
