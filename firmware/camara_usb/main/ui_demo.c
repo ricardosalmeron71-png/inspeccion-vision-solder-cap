@@ -136,14 +136,14 @@ static void practica_reiniciar(void);
 static void practica_paso(uint32_t now);
 static bool s_sd_ok = false;
 static int s_lote = 1, s_dia = 1;
-static int s_cnt[6];
+static int s_cnt[7];
 static char s_msg[160];
 static uint32_t s_msg_bg = 0x0050C8;
 static volatile int s_cap_req = 0;
 static volatile bool s_cap_ready = false;
 static uint8_t *s_cap_buf = NULL;
 static volatile size_t s_cap_len = 0;
-static const char *k_clase[] = {"", "vacio", "sin_sold", "sold_ok", "tapa_ok", "tapa_mal"};
+static const char *k_clase[] = {"", "vacio", "sin_sold", "sold_ok", "tapa_ok", "tapa_mal", "otro"};
 
 void ui_lock(void)   { xSemaphoreTake(s_lock, portMAX_DELAY); }
 void ui_unlock(void) { xSemaphoreGive(s_lock); }
@@ -268,7 +268,8 @@ static void dibujar_ui(uint8_t *fb)
         }
         else if (s_trig == T_RESULTADO) {
             int t = tipo_resultado(s_res_cls, s_res_conf);
-            if (t == 0) { txt = "INCIERTO - RECOLOQUE"; bg = 0xB09000; }
+            if (s_res_cls == CL_OTRO && s_res_conf >= UMBRAL_NG) { txt = "PIEZA NO VALIDA - REVISE"; bg = 0xE07000; }
+            else if (t == 0) { txt = "INCIERTO - RECOLOQUE"; bg = 0xB09000; }
             else if (s_res_cls == CL_SOLD_OK) { txt = "SOLDADURA OK"; bg = 0x00A000; }
             else if (s_res_cls == CL_SIN_SOLD) { txt = "SIN SOLDADURA"; bg = 0xC00000; }
             else { txt = ei_label(s_res_idx); bg = t > 0 ? 0x00A000 : 0xC00000; }
@@ -360,7 +361,7 @@ static void dibujar_ui(uint8_t *fb)
         esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 2, &esp_painter_basic_font_16,
                                 s_sd_ok ? 0x00E000 : 0xFF3030, PANEL_BG,
                                 s_sd_ok ? "microSD OK - fotos en /fotos" : "SIN microSD (inserte y toque modo)");
-        for (int c = 1; c <= 5; c++) {
+        for (int c = 1; c <= 6; c++) {
             snprintf(buf, sizeof(buf), "%-9s %4d", k_clase[c], s_cnt[c]);
             esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X + (c % 2 == 1 ? 0 : 188), CAM_Y + 24 + ((c - 1) / 2) * 26,
                                     &esp_painter_basic_font_24, 0xFFFFFF, PANEL_BG, buf);
@@ -380,8 +381,8 @@ static void dibujar_ui(uint8_t *fb)
             if (b->accion == A_RESET) dibujar_boton(fb, b, "REINICIAR", 0x8030C0);
             continue;   // en práctica solo existe el botón REINICIAR
         }
-        if (cap && b->accion == A_RESET) {
-            esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, b->x, b->y, b->w, b->h, PANEL_BG);
+        if (cap && b->accion == A_RESET) {   // en captura este botón es la clase OTRO
+            dibujar_boton(fb, b, "OTRO", (s_cap_req == CL_OTRO) ? 0xE08000 : 0x303030);
             continue;
         }
         uint32_t fondo;
@@ -429,7 +430,7 @@ static void contar_fotos(void)
     if (!d) return;
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
-        for (int c = 1; c <= 5; c++) {
+        for (int c = 1; c <= 6; c++) {
             size_t n = strlen(k_clase[c]);
             if (strncmp(de->d_name, k_clase[c], n) == 0 && de->d_name[n] == '.') { s_cnt[c]++; break; }
         }
@@ -541,7 +542,7 @@ static int buscar_boton(uint16_t x, uint16_t y)
     }
     for (size_t i = 0; i < NBTN; i++) {
         if (dentro(&s_btn[i], x, y)) {
-            if (s_modo_captura && s_btn[i].accion == A_RESET) return -1;
+            if (s_modo_captura && s_btn[i].accion == A_RESET) return CL_OTRO;
             return s_btn[i].accion;
         }
     }
@@ -568,7 +569,7 @@ static void accion_touch(int acc)
     if (s_modo_captura) {
         if (acc == A_LOTE) { s_lote = (s_lote % 99) + 1; ui_invalidate(); return; }
         if (acc == A_DIA)  { s_dia = (s_dia % 9) + 1;   ui_invalidate(); return; }
-        if (acc >= CL_VACIO && acc <= CL_TAPA_MAL) {
+        if (acc >= CL_VACIO && acc <= CL_OTRO) {
             if (!*s_cam_connected) { set_msg(0xC00000, "Sin camara: conecte el microscopio%s", NULL); return; }
             if (!s_sd_ok) { montar_sd(); }
             if (!s_sd_ok) { set_msg(0xC00000, "No se detecta la microSD%s", NULL); return; }
@@ -652,6 +653,7 @@ static void ui_task(void *arg)
                     // Sin pieza bien colocada solo se acepta "vacio"
                     int c = s_ei_cls;
                     if (!s_pos_ok && c != CL_VACIO) c = CL_NINGUNA;
+                    if (c == CL_OTRO) c = CL_NINGUNA;
                     fsm_c_update(now, c, s_ei_conf);
                 }
                 ui_invalidate();
@@ -685,7 +687,7 @@ static void ui_task(void *arg)
 
 static int clase_por_nombre(const char *n)
 {
-    for (int c = 1; c <= 5; c++) if (strcmp(n, k_clase[c]) == 0) return c;
+    for (int c = 1; c <= 6; c++) if (strcmp(n, k_clase[c]) == 0) return c;
     return CL_NINGUNA;
 }
 
