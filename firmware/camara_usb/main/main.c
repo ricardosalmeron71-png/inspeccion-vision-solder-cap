@@ -410,6 +410,17 @@ static void camera_frame_cb(const uvc_host_frame_t *frame, void *user_ctx)
                 }
             }
         }
+        {   // Recorte: cuadro cian sobre la zona que analiza el modelo (sigue a la pieza)
+            int rcx, rcy, rl;
+            if (ui_recorte(&rcx, &rcy, &rl)) {
+                int rx = overlay_x + rcx - rl / 2, ry = overlay_y + rcy - rl / 2;
+                if (rx < overlay_x) rx = overlay_x;
+                if (ry < overlay_y) ry = overlay_y;
+                if (rx + rl > overlay_x + display_width) rx = overlay_x + display_width - rl;
+                if (ry + rl > overlay_y + display_height) ry = overlay_y + display_height - rl;
+                esp_painter_draw_rect(painter, cur_frame_buf, lcd_frame_buffer_size, rx, ry, rl, rl, 3, 0x00E0FF);
+            }
+        }
         esp_painter_draw_line(painter, cur_frame_buf, lcd_frame_buffer_size, cx - 12, cy, cx + 12, cy, 2, col);
         esp_painter_draw_line(painter, cur_frame_buf, lcd_frame_buffer_size, cx, cy - 12, cx, cy + 12, 2, col);
         esp_painter_draw_string(painter, cur_frame_buf, lcd_frame_buffer_size, gx + 8, gy + lado - 24, &esp_painter_basic_font_16,

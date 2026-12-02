@@ -32,3 +32,5 @@ void ui_evaluar_posicion(const uint16_t *img, int w, int h, int stride);
 uint32_t ui_color_guia(void);
 // Modo práctica: dirección (relativa al lado del recuadro) hacia donde mover la pieza.
 bool ui_flecha_practica(float *dx, float *dy);
+// Área que ve el modelo (solo con RECORTE_CENTRO=1), en px de la imagen de cámara.
+bool ui_recorte(int *cx, int *cy, int *lado);

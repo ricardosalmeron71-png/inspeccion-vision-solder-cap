@@ -7,8 +7,9 @@ Uso (Windows):
     python recortar_fotos.py C:\\ruta\\fotos C:\\ruta\\fotos_recortadas
 
 - Lee todas las .jpg de la carpeta de entrada (fotos 640x480 de la microSD).
-- Busca el aislante color crema dentro del recuadro guia (mismo metodo que la placa)
-  y centra el recorte ahi. Si no lo encuentra (p.ej. clase vacio/otro) recorta el centro.
+- Localiza la pieza EN CUALQUIER LUGAR de la foto, sin depender del color
+  (dorado, plateado, niquel...), con o sin tapa: mismo metodo que la placa.
+  Si no la encuentra (p.ej. clase vacio) recorta el centro.
 - Guarda recortes de 240x240 con el MISMO nombre (las etiquetas no cambian).
 Sube a Edge Impulse las fotos recortadas.
 """
@@ -17,26 +18,52 @@ import numpy as np
 from PIL import Image
 
 RECORTE_PX = 240        # igual que RECORTE_PX en ui_demo.c
-AREA_MIN = 0.025        # igual que POS_AREA_MIN
+
+
+def _tramo(pf):
+    """Mayor tramo contiguo >= 50 % del máximo (tolera huecos de 3), igual que la placa."""
+    mx = pf.max()
+    if mx == 0:
+        return 0, -1
+    idx = np.where(pf >= mx // 2)[0]
+    best = (idx[0], idx[0]); s = p = idx[0]
+    for i in idx[1:]:
+        if i - p > 3:
+            if p - s > best[1] - best[0]:
+                best = (s, p)
+            s = i
+        p = i
+    if p - s > best[1] - best[0]:
+        best = (s, p)
+    return best
 
 
 def centro_pieza(img):
+    """Localiza la pieza sin depender de su color (mismo método que localizar_cuerpo en ui_demo.c)."""
     a = np.asarray(img.convert("RGB"), dtype=np.int32)
-    h, w, _ = a.shape
-    lado = min(w, h) * 8 // 10
-    x0, y0 = (w - lado) // 2, (h - lado) // 2
-    ys, xs = np.mgrid[0:lado:4, 0:lado:4]
-    p = a[y0 + ys, x0 + xs]
-    r, g, b = p[..., 0] & 0xF8, p[..., 1] & 0xFC, p[..., 2] & 0xF8   # como RGB565
-    dentro = (xs - lado // 2) ** 2 + (ys - lado // 2) ** 2 <= (lado * 4 // 10) ** 2
-    crema = dentro & (r > 170) & (g > 150) & (r - b >= 0) & (r - b <= 90)
-    n = int(crema.sum())
-    area = n / crema.size
-    if area < AREA_MIN:
+    a = (a[0::4, 0::4] + a[0::4, 2::4] + a[2::4, 0::4] + a[2::4, 2::4]) >> 2    # celdas 4x4
+    a = a & np.array([0xF8, 0xFC, 0xF8])                                        # como RGB565
+    GH, GW, _ = a.shape
+    Y = (a[..., 0] * 2 + a[..., 1] * 5 + a[..., 2]) >> 3
+    orilla = np.zeros((GH, GW), bool); orilla[0] = orilla[-1] = orilla[:, 0] = orilla[:, -1] = True
+    orilla1 = np.zeros((GH, GW), bool); orilla1[1, 1:-1] = orilla1[-2, 1:-1] = orilla1[1:-1, 1] = orilla1[1:-1, -2] = True
+    bg = np.median(a[orilla], axis=0).astype(int)
+    d = np.abs(a - bg).sum(2)
+    g = np.zeros_like(Y)
+    g[1:-1, 1:-1] = np.abs(Y[1:-1, 2:] - Y[1:-1, :-2]) + np.abs(Y[2:, 1:-1] - Y[:-2, 1:-1])
+    tc = max(45, int(np.median(d[orilla])) * 3 + 30)
+    tg = max(25, int(np.median(g[orilla1])) * 4)
+    m = np.zeros((GH, GW), bool)
+    m[1:-1, 1:-1] = (d[1:-1, 1:-1] > tc) | (g[1:-1, 1:-1] > tg)
+    for _ in range(4):
+        n = m.copy(); n[1:] |= m[:-1]; n[:-1] |= m[1:]; n[:, 1:] |= m[:, :-1]; n[:, :-1] |= m[:, 1:]; m = n
+    y0, y1 = _tramo(m.sum(1)); x0, x1 = _tramo(m.sum(0))
+    area = m.mean()
+    ok = area >= 0.25 and (x1 - x0) >= 25 and (y1 - y0) >= 25
+    w, h = img.size
+    if not ok:
         return w // 2, h // 2, area, False
-    cx = xs[crema].mean() - lado / 2
-    cy = ys[crema].mean() - lado / 2
-    return int(w / 2 + cx), int(h / 2 + cy), area, True
+    return (x0 + x1) * 2 + 2, (y0 + y1) * 2 + 2, area, True
 
 
 def recortar(ruta_in, ruta_out):

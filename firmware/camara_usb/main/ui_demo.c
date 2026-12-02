@@ -4,6 +4,7 @@
 //  - Modo CAPTURA: al tocar una clase se guarda el cuadro actual de la cámara en la
 //    microSD como /sdcard/fotos/<clase>.L<lote>.d<dia>.<num>.jpg
 #include <stdio.h>
+#include <stdlib.h>
 #include <math.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -91,6 +92,8 @@ static bool s_ei_tiene_vacio = false;
 //     Requiere un modelo entrenado con fotos recortadas igual (docs/recortar_fotos.py).
 #define RECORTE_CENTRO 0
 #define RECORTE_PX     240
+static volatile int s_rec_cx = 320, s_rec_cy = 240;   // centro de la pieza (px de la cámara)
+
 #define UMBRAL_CONF 0.85f
 #define UMBRAL_NG   0.60f   // para rechazar basta menos certeza (rechazar de más es seguro)
 #define UMBRAL_OK   0.95f   // más estricto para aprobar: un falso OK es el error peligroso
@@ -697,8 +700,172 @@ static int clase_por_nombre(const char *n)
 }
 
 // Desde la tarea de la cámara: evalúa si la pieza está centrada.
+// Para dibujar en pantalla el área que se inspecciona.
+bool ui_recorte(int *cx, int *cy, int *lado)
+{
+#if RECORTE_CENTRO
+    if (!s_pieza_presente) return false;
+    *cx = s_rec_cx; *cy = s_rec_cy; *lado = RECORTE_PX;
+    return true;
+#else
+    return false;
+#endif
+}
+
+#if RECORTE_CENTRO
+// Mayor tramo contiguo de un perfil por encima del 50 % de su máximo (tolera huecos de 3).
+static void tramo(const uint16_t *pf, int n, int *a, int *b)
+{
+    int mx = 0;
+    for (int i = 0; i < n; i++) if (pf[i] > mx) mx = pf[i];
+    int t = mx / 2, s = -1, p = -1, ba = 0, bb = -1;
+    if (mx == 0) { *a = 0; *b = -1; return; }
+    for (int i = 0; i < n; i++) {
+        if (pf[i] < t || pf[i] == 0) continue;
+        if (s < 0) { s = p = i; continue; }
+        if (i - p > 3) { if (p - s > bb - ba) { ba = s; bb = p; } s = i; }
+        p = i;
+    }
+    if (s >= 0 && p - s > bb - ba) { ba = s; bb = p; }
+    *a = ba; *b = bb;
+}
+
+// Localiza la PIEZA en TODA la imagen sin depender de su color (dorado, plateado, níquel...):
+// celdas de 4x4 px que difieren del color del fondo (estimado en la orilla de la imagen)
+// o que tienen bordes/textura; se dilatan para rellenar el interior y se toma el
+// mayor bloque por filas y columnas (la patita delgada queda fuera).
+// Sirve igual con o sin tapa. Devuelve el centro (px) y la fracción de celdas de pieza.
+#define LG_W 160
+#define LG_H 120
+static int mediana_hist(const uint16_t *hist, int nb, int total)
+{
+    int acc = 0;
+    for (int i = 0; i < nb; i++) { acc += hist[i]; if (acc * 2 >= total) return i; }
+    return nb - 1;
+}
+static bool localizar_cuerpo(const uint16_t *img, int w, int h, int stride, int *pcx, int *pcy, float *parea)
+{
+    static uint8_t *R, *G, *B, *M, *T;
+    static int16_t *Y;
+    static uint16_t hist[3][256], hd[800], hg[512];
+    static uint16_t filas[LG_H], cols[LG_W];
+    if (!R) {
+        size_t n = LG_W * LG_H;
+        uint8_t *buf = heap_caps_malloc(n * 5 + n * 2, MALLOC_CAP_SPIRAM);
+        if (!buf) return false;
+        R = buf; G = R + n; B = G + n; M = B + n; T = M + n; Y = (int16_t *)(T + n);
+    }
+    int GW = w / 4, GH = h / 4;
+    if (GW > LG_W) GW = LG_W;
+    if (GH > LG_H) GH = LG_H;
+    // 1) promedio de 4 muestras por celda
+    for (int gy = 0; gy < GH; gy++) {
+        const uint16_t *f0 = img + (size_t)(gy * 4) * stride, *f1 = f0 + 2 * stride;
+        for (int gx = 0; gx < GW; gx++) {
+            uint16_t q[4] = {f0[gx * 4], f0[gx * 4 + 2], f1[gx * 4], f1[gx * 4 + 2]};
+            int r = 0, g = 0, b = 0;
+            for (int k = 0; k < 4; k++) {
+                r += ((q[k] >> 11) & 0x1F) << 3; g += ((q[k] >> 5) & 0x3F) << 2; b += (q[k] & 0x1F) << 3;
+            }
+            int i = gy * LG_W + gx;
+            R[i] = r >> 2; G[i] = g >> 2; B[i] = b >> 2;
+            Y[i] = (int16_t)((R[i] * 2 + G[i] * 5 + B[i]) >> 3);
+        }
+    }
+    // 2) color del fondo = mediana de la orilla
+    memset(hist, 0, sizeof(hist));
+    int nb = 0;
+    for (int gy = 0; gy < GH; gy++) for (int gx = 0; gx < GW; gx++) {
+        if (gy != 0 && gy != GH - 1 && gx != 0 && gx != GW - 1) continue;
+        int i = gy * LG_W + gx;
+        hist[0][R[i]]++; hist[1][G[i]]++; hist[2][B[i]]++; nb++;
+    }
+    int br = mediana_hist(hist[0], 256, nb), bgc = mediana_hist(hist[1], 256, nb), bb = mediana_hist(hist[2], 256, nb);
+    // 3) umbrales adaptativos (ruido del fondo)
+    memset(hd, 0, sizeof(hd)); memset(hg, 0, sizeof(hg));
+    int ng = 0;
+    for (int gy = 0; gy < GH; gy++) for (int gx = 0; gx < GW; gx++) {
+        int i = gy * LG_W + gx;
+        bool orilla = (gy == 0 || gy == GH - 1 || gx == 0 || gx == GW - 1);
+        bool orilla1 = (gy == 1 || gy == GH - 2 || gx == 1 || gx == GW - 2) && !orilla;
+        if (orilla) { int d = abs(R[i] - br) + abs(G[i] - bgc) + abs(B[i] - bb); hd[d < 799 ? d : 799]++; }
+        if (orilla1) {
+            int gr = abs(Y[i + 1] - Y[i - 1]) + abs(Y[i + LG_W] - Y[i - LG_W]);
+            hg[gr < 511 ? gr : 511]++; ng++;
+        }
+    }
+    int tc = mediana_hist(hd, 800, nb) * 3 + 30; if (tc < 45) tc = 45;
+    int tg = mediana_hist(hg, 512, ng) * 4;      if (tg < 25) tg = 25;
+    // 4) máscara: distinto al fondo o con bordes
+    memset(M, 0, LG_W * LG_H);
+    for (int gy = 1; gy < GH - 1; gy++) for (int gx = 1; gx < GW - 1; gx++) {
+        int i = gy * LG_W + gx;
+        int d = abs(R[i] - br) + abs(G[i] - bgc) + abs(B[i] - bb);
+        int gr = abs(Y[i + 1] - Y[i - 1]) + abs(Y[i + LG_W] - Y[i - LG_W]);
+        M[i] = (d > tc || gr > tg);
+    }
+    // 5) dilatar 4 veces (rellena el interior liso entre bordes)
+    for (int it = 0; it < 4; it++) {
+        memcpy(T, M, LG_W * LG_H);
+        for (int gy = 0; gy < GH; gy++) for (int gx = 0; gx < GW; gx++) {
+            int i = gy * LG_W + gx;
+            if (T[i]) continue;
+            if ((gx > 0 && T[i - 1]) || (gx < GW - 1 && T[i + 1]) || (gy > 0 && T[i - LG_W]) || (gy < GH - 1 && T[i + LG_W])) M[i] = 1;
+        }
+    }
+    // 6) perfiles y mayor bloque
+    memset(filas, 0, sizeof(filas)); memset(cols, 0, sizeof(cols));
+    uint32_t n = 0;
+    for (int gy = 0; gy < GH; gy++) for (int gx = 0; gx < GW; gx++)
+        if (M[gy * LG_W + gx]) { filas[gy]++; cols[gx]++; n++; }
+    int y0, y1, x0, x1;
+    tramo(filas, GH, &y0, &y1);
+    tramo(cols, GW, &x0, &x1);
+    *parea = (float)n / (GW * GH);
+    *pcx = (x0 + x1) * 2 + 2;
+    *pcy = (y0 + y1) * 2 + 2;
+    return (*parea >= 0.25f && (x1 - x0) >= 25 && (y1 - y0) >= 25);
+}
+#endif
+
 void ui_evaluar_posicion(const uint16_t *img, int w, int h, int stride)
 {
+#if RECORTE_CENTRO
+    {
+        int lg = ((w < h) ? w : h) * 8 / 10;
+        int cx = w / 2, cy = h / 2; float area = 0;
+        bool pres = localizar_cuerpo(img, w, h, stride, &cx, &cy, &area);
+        static int quietos = 0, buenos = 0;
+        float rx = (float)(cx - w / 2) / lg, ry = (float)(cy - h / 2) / lg;
+        if (pres) {
+            float mx = rx - s_pos_cx, my = ry - s_pos_cy;
+            quietos = (sqrtf(mx * mx + my * my) <= QUIETO_MOV) ? (quietos < QUIETO_CUADROS ? quietos + 1 : QUIETO_CUADROS) : 0;
+            s_pos_cx = rx; s_pos_cy = ry;
+            s_rec_cx = cx; s_rec_cy = cy;
+        } else {
+            quietos = 0;
+        }
+        // Basta con que el recorte quepa en la imagen: la pieza puede estar en cualquier lugar.
+        int m = s_pos_ok ? 0 : 8, hr = RECORTE_PX / 2;
+        bool ok = pres && cx >= hr - m && cx <= w - hr + m && cy >= hr - m && cy <= h - hr + m;
+        if (!s_pos_ok) ok = ok && cx >= hr + 8 && cx <= w - hr - 8 && cy >= hr + 8 && cy <= h - hr - 8;
+        buenos = ok ? (buenos < 3 ? buenos + 1 : 3) : 0;
+        s_pieza_presente = pres;
+        s_pos_area = area;
+        s_pos_dist = sqrtf(rx * rx + ry * ry);
+        static int64_t t_log = 0;
+        int64_t ahora = esp_timer_get_time();
+        if (ahora - t_log > 1000000) {
+            t_log = ahora;
+            ESP_LOGI(TAG, "posicion: cuerpo en (%d,%d) area=%.3f -> %s", cx, cy, area, ok ? "OK" : "NO");
+        }
+        bool antes = s_pos_ok, q_antes = s_pos_quieto;
+        s_pos_ok = (buenos >= 3);
+        s_pos_quieto = (quietos >= QUIETO_CUADROS);
+        if (antes != s_pos_ok || q_antes != s_pos_quieto) ui_invalidate();
+        return;
+    }
+#endif
     int lado = ((w < h) ? w : h) * 8 / 10;
     int x0 = (w - lado) / 2, y0 = (h - lado) / 2;
     uint32_t n = 0, tot = 0;
@@ -886,8 +1053,7 @@ void ui_on_decoded_frame(const uint16_t *img, int w, int h, int stride)
 #if RECORTE_CENTRO
     // Solo el círculo interior (zona de soldadura), centrado donde se detectó la pieza.
     int lado = RECORTE_PX;
-    int lg = ((w < h) ? w : h) * 8 / 10;                 // lado del recuadro guía
-    int cx = w / 2 + (int)(s_pos_cx * lg), cy = h / 2 + (int)(s_pos_cy * lg);
+    int cx = s_rec_cx, cy = s_rec_cy;                    // centro del cuerpo detectado
     int x0 = cx - lado / 2, y0 = cy - lado / 2;
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
