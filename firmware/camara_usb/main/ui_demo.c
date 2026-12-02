@@ -87,6 +87,14 @@ static volatile int s_ei_ms = 0;
 static volatile uint32_t s_ei_seq = 0;
 static bool s_ei_tiene_vacio = false;
 #define UMBRAL_CONF 0.85f
+#define UMBRAL_OK   0.95f   // más estricto para aprobar: un falso OK es el error peligroso
+// 1 = OK, -1 = NG, 0 = incierto
+static int tipo_resultado(int cls, float conf)
+{
+    if ((cls == CL_SOLD_OK || cls == CL_TAPA_OK) && conf >= UMBRAL_OK) return 1;
+    if ((cls == CL_SIN_SOLD || cls == CL_TAPA_MAL) && conf >= UMBRAL_CONF) return -1;
+    return 0;
+}
 
 // ---- posición de la pieza (detección por color, sin modelo) ----
 // Busca el aislante color crema del conector dentro del recuadro guía y mide
@@ -258,10 +266,11 @@ static void dibujar_ui(uint8_t *fb)
             txt = tb; bg = 0x0050C8;
         }
         else if (s_trig == T_RESULTADO) {
-            if (s_res_conf < UMBRAL_CONF) { txt = "INCIERTO - RECOLOQUE"; bg = 0xB09000; }
+            int t = tipo_resultado(s_res_cls, s_res_conf);
+            if (t == 0) { txt = "INCIERTO - RECOLOQUE"; bg = 0xB09000; }
             else if (s_res_cls == CL_SOLD_OK) { txt = "SOLDADURA OK"; bg = 0x00A000; }
             else if (s_res_cls == CL_SIN_SOLD) { txt = "SIN SOLDADURA"; bg = 0xC00000; }
-            else { txt = ei_label(s_res_idx); bg = 0x0050C8; }
+            else { txt = ei_label(s_res_idx); bg = t > 0 ? 0x00A000 : 0xC00000; }
         }
         else if (s_trig == T_MOVIDA) { txt = "PIEZA MOVIDA - CENTRE DE NUEVO"; bg = 0xE07000; }
         else if (!s_pos_ok) { txt = "COLOQUE LA PIEZA"; bg = 0xE07000; }
@@ -738,10 +747,8 @@ uint32_t ui_color_guia(void)
 {
     if (MODO_DISPARO) {
         if (s_trig == T_RESULTADO) {
-            if (s_res_conf < UMBRAL_CONF) return 0xFFDD18;
-            if (s_res_cls == CL_SOLD_OK || s_res_cls == CL_TAPA_OK) return 0x00E000;
-            if (s_res_cls == CL_SIN_SOLD || s_res_cls == CL_TAPA_MAL) return 0xFF2020;
-            return 0xFFDD18;
+            int t = tipo_resultado(s_res_cls, s_res_conf);
+            return t > 0 ? 0x00E000 : t < 0 ? 0xFF2020 : 0xFFDD18;
         }
         return s_pos_ok ? 0xFFDD18 : 0xFF8000;
     }
@@ -836,8 +843,9 @@ static void disparo_paso(uint32_t now)
             ESP_LOGW(TAG, "disparo: pieza movida durante el analisis, se descarta");
         } else if (s_ei_seq != s_trig_seq0) {
             s_res_cls = s_ei_cls; s_res_idx = s_ei_idx; s_res_conf = s_ei_conf;
-            if (s_res_conf < UMBRAL_CONF) s_n_inc++;
-            else if (s_res_cls == CL_SOLD_OK || s_res_cls == CL_TAPA_OK) s_n_ok++;
+            int t = tipo_resultado(s_res_cls, s_res_conf);
+            if (t == 0) s_n_inc++;
+            else if (t > 0) s_n_ok++;
             else s_n_ng++;
             s_trig = T_RESULTADO;
             t_aus = now;
