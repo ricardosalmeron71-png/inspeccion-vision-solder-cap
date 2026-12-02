@@ -378,11 +378,12 @@ static void camera_frame_cb(const uvc_host_frame_t *frame, void *user_ctx)
         // Recuadro guía: zona cuadrada central que ve el modelo
         // (Edge Impulse "Fit shortest axis" recorta el centro de la imagen).
         uint16_t lado = (display_width < display_height) ? display_width : display_height;
+        lado = (lado * 8 / 10) & ~1;   // 20 % más chico: zona de colocación con margen
         uint16_t gx = overlay_x + (display_width - lado) / 2;
         uint16_t gy = overlay_y + (display_height - lado) / 2;
         esp_painter_draw_rect(painter, cur_frame_buf, lcd_frame_buffer_size, gx, gy, lado, lado, 3, ESP_PAINTER_COLOR_YELLOW);
         esp_painter_draw_string(painter, cur_frame_buf, lcd_frame_buffer_size, gx + 6, gy + lado - 22, &esp_painter_basic_font_16,
-                                ESP_PAINTER_COLOR_YELLOW, ESP_PAINTER_COLOR_TRANSPARENT, "AREA DEL MODELO - centre la pieza");
+                                ESP_PAINTER_COLOR_YELLOW, ESP_PAINTER_COLOR_TRANSPARENT, "COLOQUE LA PIEZA AQUI");
     }
     if (current_width != display_width || current_height != display_height) {
         ESP_ERROR_CHECK(esp_painter_draw_string_format(
