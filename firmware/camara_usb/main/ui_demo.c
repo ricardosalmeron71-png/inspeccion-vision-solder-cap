@@ -87,12 +87,13 @@ static volatile int s_ei_ms = 0;
 static volatile uint32_t s_ei_seq = 0;
 static bool s_ei_tiene_vacio = false;
 #define UMBRAL_CONF 0.85f
+#define UMBRAL_NG   0.60f   // para rechazar basta menos certeza (rechazar de más es seguro)
 #define UMBRAL_OK   0.95f   // más estricto para aprobar: un falso OK es el error peligroso
 // 1 = OK, -1 = NG, 0 = incierto
 static int tipo_resultado(int cls, float conf)
 {
     if ((cls == CL_SOLD_OK || cls == CL_TAPA_OK) && conf >= UMBRAL_OK) return 1;
-    if ((cls == CL_SIN_SOLD || cls == CL_TAPA_MAL) && conf >= UMBRAL_CONF) return -1;
+    if ((cls == CL_SIN_SOLD || cls == CL_TAPA_MAL) && conf >= UMBRAL_NG) return -1;
     return 0;
 }
 
@@ -103,7 +104,7 @@ static volatile bool s_pos_ok = false;
 static volatile float s_pos_dist = 1.0f;   // distancia al centro / lado del recuadro
 static volatile float s_pos_area = 0.0f;   // fracción del recuadro con color crema
 // Calibrado con fotos reales: centrada d=0.10 a=0.09 · movida d=0.16 a=0.07 · vacío a=0.00
-#define POS_AREA_MIN   0.04f
+#define POS_AREA_MIN   0.025f
 #define POS_DIST_MAX   0.17f   // entrar a "bien colocada" (perno dentro de ~2/3 del círculo)
 #define POS_DIST_SALIDA 0.20f  // para salir (histéresis: no parpadea en el borde)
 #define QUIETO_MOV     0.02f   // movimiento máx. entre cuadros para considerarla quieta
@@ -705,7 +706,7 @@ void ui_evaluar_posicion(const uint16_t *img, int w, int h, int stride)
             // solo dentro de un círculo central (evita brillos del cuerpo dorado en las orillas)
             int dx = x - lado / 2, dy = y - lado / 2;
             if (dx * dx + dy * dy > (lado * 4 / 10) * (lado * 4 / 10)) continue;
-            if (r > 190 && g > 170 && (r - b) >= 15 && (r - b) <= 90) { n++; sx += x; sy += y; }
+            if (r > 170 && g > 150 && (r - b) >= 0 && (r - b) <= 90)   // tolera balance de blancos azulado { n++; sx += x; sy += y; }
         }
     }
     float area = tot ? (float)n / tot : 0;
