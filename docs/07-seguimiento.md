@@ -54,3 +54,13 @@
 | 2026-12-01 | Pantalla: 01_HelloWorld ya compila y sube con el core esp32 3.3.11 y el parche de GFX_Library_for_Arduino, pero falla en runtime con abort() al llamar gfx->begin() (pantalla no enciende). Pendiente: verificar PSRAM/Chip Variant y decodificar la dirección de la falla con addr2line |
 | 2026-12-01 | **Pantalla funcionando:** 01_HelloWorld recompilado (Core Debug Level Verbose) arranca: `MIPI DSI PHY Powered on`, `send init commands success`, `gfx->begin() ok`. PSRAM 32 MB detectada. GPIO ocupados por la placa: 32 (retroiluminación, LEDC), 33 (reset de pantalla), 37/38 (UART0). No se confirmó la causa exacta del abort() anterior: la versión que fallaba (ELF 902fe085c) no volvió a probarse tras recompilar |
 | 2026-12-01 | Cámara USB funcionando en la placa (ESP-IDF 5.5.5). Demo táctil con logo Amphenol RF. Programa de captura de fotos a microSD (`captura_fotos.bin`) listo, sin probar en placa |
+
+## 2026-12-02 — Velocidad, disparo por posición y recorte que sigue a la pieza
+- v1h: ESP-NN genérico → inferencia de ~6.8 s a ~1 s (mismos resultados verificados en PC).
+- v1g–v1k: disparo de una inspección por pieza al colocarla; OK ≥95 %, NG ≥60 %; botón OTRO en captura.
+- v1l (prueba): localizador de pieza independiente del color (fondo + bordes), sirve con o sin tapa;
+  recorte 240x240 que sigue a la pieza (cuadro cian). Probado en placa: funciona bien.
+- Se redujo el zoom del microscopio para que el conector completo quede siempre en la imagen
+  → detección más fluida. **Mantener este zoom fijo** para capturar el dataset v2.
+- Siguiente: capturar con este zoom (sold_ok, sin_sold, tapa_ok, tapa_mal, vacio, otro),
+  recortar con tools/recortar_fotos.py, entrenar 160x160 y activar RECORTE_CENTRO=1.
