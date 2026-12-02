@@ -30,3 +30,5 @@ void ui_on_decoded_frame(const uint16_t *img, int w, int h, int stride);
 // Detección de posición de la pieza y color del recuadro guía.
 void ui_evaluar_posicion(const uint16_t *img, int w, int h, int stride);
 uint32_t ui_color_guia(void);
+// Modo práctica: dirección (relativa al lado del recuadro) hacia donde mover la pieza.
+bool ui_flecha_practica(float *dx, float *dy);

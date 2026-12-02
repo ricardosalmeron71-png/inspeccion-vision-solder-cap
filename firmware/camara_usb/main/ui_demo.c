@@ -71,7 +71,8 @@ static int s_sim_class = CL_VACIO;
 // ---- captura ----
 #define CAP_DIR  BSP_SD_MOUNT_POINT "/fotos"
 #define CAP_MAX  (1024 * 1024)
-enum { MODO_AUTO = 0, MODO_SIM = 1, MODO_CAP = 2 };
+enum { MODO_AUTO = 0, MODO_SIM = 1, MODO_CAP = 2, MODO_PRAC = 3 };
+#define N_MODOS 4
 static volatile int s_modo = MODO_AUTO;
 #define s_modo_captura (s_modo == MODO_CAP)
 
@@ -94,7 +95,20 @@ static volatile bool s_pos_ok = false;
 static volatile float s_pos_dist = 1.0f;   // distancia al centro / lado del recuadro
 static volatile float s_pos_area = 0.0f;   // fracción del recuadro con color crema
 #define POS_AREA_MIN   0.03f
-#define POS_DIST_MAX   0.15f
+#define POS_DIST_MAX   0.20f   // ~80 % del radio del círculo guía (25.5 % del lado)
+static volatile float s_pos_cx = 0, s_pos_cy = 0;   // centro detectado, relativo al lado (-0.5..0.5)
+static volatile bool s_pieza_presente = false;
+
+// ---- modo práctica (entrenamiento de operadores para centrar la pieza) ----
+#define PRAC_INTENTOS 5
+enum { P_ESPERA = 0, P_CENTRANDO, P_LOGRADO, P_FIN };
+static int s_prac_estado = P_ESPERA;
+static int s_prac_n = 0;                    // intentos completados
+static uint32_t s_prac_t0 = 0;              // inicio del intento (ms)
+static uint32_t s_prac_ms[PRAC_INTENTOS];   // tiempo de cada intento
+static const char *pista_direccion(void);
+static void practica_reiniciar(void);
+static void practica_paso(uint32_t now);
 static bool s_sd_ok = false;
 static int s_lote = 1, s_dia = 1;
 static int s_cnt[6];
@@ -191,8 +205,10 @@ static void dibujar_ui(uint8_t *fb)
                                 &esp_painter_basic_font_24, 0x0063A7, 0xFFFFFF, titulo);
     }
     {
-        const char *tm = (s_modo == MODO_AUTO) ? "MODO: AUTO" : (s_modo == MODO_SIM) ? "MODO: SIMULACION" : "MODO: CAPTURA";
-        uint32_t cm = (s_modo == MODO_AUTO) ? 0x00A000 : (s_modo == MODO_SIM) ? 0x0063A7 : 0xE08000;
+        const char *tm = (s_modo == MODO_AUTO) ? "MODO: AUTO" : (s_modo == MODO_SIM) ? "MODO: SIMULACION" :
+                         (s_modo == MODO_CAP) ? "MODO: CAPTURA" : "MODO: PRACTICA";
+        uint32_t cm = (s_modo == MODO_AUTO) ? 0x00A000 : (s_modo == MODO_SIM) ? 0x0063A7 :
+                      (s_modo == MODO_CAP) ? 0xE08000 : 0x8030C0;
         dibujar_boton(fb, &s_btn_modo, tm, cm);
     }
     esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, 0, HEADER_H - 4, BSP_LCD_H_RES * 82 / 100, 4, 0x0063A7);
@@ -203,6 +219,18 @@ static void dibujar_ui(uint8_t *fb)
     if (cap) {
         esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, 0, HEADER_H, BSP_LCD_H_RES, UI_BAND_H - HEADER_H, s_msg_bg);
         texto_centrado(fb, 0, BSP_LCD_H_RES, HEADER_H + 18, &esp_painter_basic_font_24, 0xFFFFFF, s_msg_bg, s_msg);
+    } else if (s_modo == MODO_PRAC) {
+        char tb[64];
+        const char *txt; uint32_t bg;
+        if (!*s_cam_connected) { txt = "SIN CAMARA"; bg = 0x404040; }
+        else if (s_prac_estado == P_ESPERA) { txt = "COLOQUE LA PIEZA EN EL CIRCULO"; bg = 0x0050C8; }
+        else if (s_prac_estado == P_CENTRANDO) { txt = pista_direccion(); bg = 0xE07000; }
+        else if (s_prac_estado == P_LOGRADO) {
+            snprintf(tb, sizeof(tb), "CENTRADA en %.1f s - RETIRE LA PIEZA", s_prac_ms[s_prac_n - 1] / 1000.0f);
+            txt = tb; bg = 0x00A000;
+        } else { txt = "PRACTICA TERMINADA"; bg = 0x00A000; }
+        esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, 0, HEADER_H, BSP_LCD_H_RES, UI_BAND_H - HEADER_H, bg);
+        texto_centrado(fb, 0, BSP_LCD_H_RES, HEADER_H + 18, &esp_painter_basic_font_24, 0xFFFFFF, bg, txt);
     } else if (s_modo == MODO_AUTO && !s_ei_tiene_vacio) {
         // Modelo sin clase "vacio": inspección directa cuadro a cuadro (sin ciclo)
         const char *txt; uint32_t bg;
@@ -228,7 +256,36 @@ static void dibujar_ui(uint8_t *fb)
     }
 
     char buf[48];
-    if (!cap) {
+    if (s_modo == MODO_PRAC) {
+        esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 4, &esp_painter_basic_font_24, 0xFFDD18, PANEL_BG,
+                                "PRACTICA DE CENTRADO");
+        const char *pasos[] = {"1. Coloque la pieza en el circulo",
+                               "2. Siga la flecha hasta que",
+                               "   el recuadro se ponga VERDE",
+                               "3. Retire la pieza y repita",
+                               "Meta: 5 piezas, menos de 3 s c/u"};
+        for (int i = 0; i < 5; i++) {
+            esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 36 + i * 20, &esp_painter_basic_font_16,
+                                    0xFFFFFF, PANEL_BG, pasos[i]);
+        }
+        uint32_t suma = 0;
+        for (int i = 0; i < PRAC_INTENTOS; i++) {
+            if (i < s_prac_n) {
+                snprintf(buf, sizeof(buf), "Pieza %d: %.1f s", i + 1, s_prac_ms[i] / 1000.0f);
+                suma += s_prac_ms[i];
+            } else {
+                snprintf(buf, sizeof(buf), "Pieza %d: --", i + 1);
+            }
+            esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X + (i % 2) * 188, CAM_Y + 146 + (i / 2) * 22,
+                                    &esp_painter_basic_font_16,
+                                    (i < s_prac_n) ? (s_prac_ms[i] <= 3000 ? 0x00E000 : 0xFFDD18) : 0x808080, PANEL_BG, buf);
+        }
+        if (s_prac_n > 0) {
+            snprintf(buf, sizeof(buf), "Promedio: %.1f s", suma / 1000.0f / s_prac_n);
+            esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 216, &esp_painter_basic_font_24,
+                                    (suma / s_prac_n) <= 3000 ? 0x00E000 : 0xFFDD18, PANEL_BG, buf);
+        }
+    } else if (!cap) {
         snprintf(buf, sizeof(buf), "OK: %lu", (unsigned long)fsm_c_ok());
         esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 4, &esp_painter_basic_font_48, 0x00E000, PANEL_BG, buf);
         snprintf(buf, sizeof(buf), "NG: %lu", (unsigned long)fsm_c_ng());
@@ -276,6 +333,10 @@ static void dibujar_ui(uint8_t *fb)
     // ---- Botones de clase ----
     for (size_t i = 0; i < NBTN; i++) {
         const boton_t *b = &s_btn[i];
+        if (s_modo == MODO_PRAC) {
+            if (b->accion == A_RESET) dibujar_boton(fb, b, "REINICIAR", 0x8030C0);
+            continue;   // en práctica solo existe el botón REINICIAR
+        }
         if (cap && b->accion == A_RESET) {
             esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, b->x, b->y, b->w, b->h, PANEL_BG);
             continue;
@@ -427,6 +488,10 @@ static bool dentro(const boton_t *b, uint16_t x, uint16_t y)
 static int buscar_boton(uint16_t x, uint16_t y)
 {
     if (dentro(&s_btn_modo, x, y)) return A_MODO;
+    if (s_modo == MODO_PRAC) {
+        for (size_t i = 0; i < NBTN; i++) if (s_btn[i].accion == A_RESET && dentro(&s_btn[i], x, y)) return A_RESET;
+        return -1;
+    }
     if (s_modo_captura) {
         if (dentro(&s_btn_lote, x, y)) return A_LOTE;
         if (dentro(&s_btn_dia, x, y)) return A_DIA;
@@ -443,13 +508,18 @@ static int buscar_boton(uint16_t x, uint16_t y)
 static void accion_touch(int acc)
 {
     if (acc == A_MODO) {
-        s_modo = (s_modo + 1) % 3;
+        s_modo = (s_modo + 1) % N_MODOS;
+        if (s_modo == MODO_PRAC) practica_reiniciar();
         if (s_modo_captura) {
             montar_sd();
             set_msg(s_sd_ok ? 0x0050C8 : 0xC00000,
                     s_sd_ok ? "MODO CAPTURA: coloque la pieza y toque la clase%s" : "No se detecta la microSD%s", NULL);
         }
         ui_invalidate();
+        return;
+    }
+    if (s_modo == MODO_PRAC) {
+        if (acc == A_RESET) practica_reiniciar();
         return;
     }
     if (s_modo_captura) {
@@ -522,7 +592,9 @@ static void ui_task(void *arg)
             }
         }
 
-        // Ciclo (solo en modo demo)
+        if (s_modo == MODO_PRAC) practica_paso(now);
+
+        // Ciclo
         if (s_modo == MODO_SIM && now - t_fsm >= 100) {
             t_fsm = now;
             fsm_c_update(now, s_sim_class, 0.99f);
@@ -596,7 +668,10 @@ void ui_evaluar_posicion(const uint16_t *img, int w, int h, int stride)
     if (n > 0) {
         float cx = (float)sx / n - lado / 2.0f, cy = (float)sy / n - lado / 2.0f;
         dist = sqrtf(cx * cx + cy * cy) / lado;
+        s_pos_cx = cx / lado;
+        s_pos_cy = cy / lado;
     }
+    s_pieza_presente = (area >= POS_AREA_MIN);
     static int buenos = 0;
     bool ok = (area >= POS_AREA_MIN && dist <= POS_DIST_MAX);
     buenos = ok ? (buenos < 3 ? buenos + 1 : 3) : 0;
@@ -619,6 +694,7 @@ void ui_evaluar_posicion(const uint16_t *img, int w, int h, int stride)
 uint32_t ui_color_guia(void)
 {
     if (!s_pos_ok) return 0xFF8000;
+    if (s_modo == MODO_PRAC) return 0x00E000;
     if (s_modo == MODO_AUTO && s_ei_conf >= UMBRAL_CONF) {
         if (s_ei_cls == CL_SOLD_OK || s_ei_cls == CL_TAPA_OK) return 0x00E000;
         if (s_ei_cls == CL_SIN_SOLD || s_ei_cls == CL_TAPA_MAL) return 0xFF2020;
@@ -629,6 +705,61 @@ uint32_t ui_color_guia(void)
         if (e == 6) return 0xFF2020;
     }
     return 0xFFDD18;
+}
+
+// Modo práctica: dirección en que hay que mover la pieza (para dibujar la flecha).
+bool ui_flecha_practica(float *dx, float *dy)
+{
+    if (s_modo != MODO_PRAC || !s_pieza_presente || s_pos_ok || s_prac_estado != P_CENTRANDO) return false;
+    *dx = -s_pos_cx;
+    *dy = -s_pos_cy;
+    return true;
+}
+
+static const char *pista_direccion(void)
+{
+    float dx = -s_pos_cx, dy = -s_pos_cy;   // hacia dónde mover la pieza (en la pantalla)
+    bool horiz = fabsf(dx) >= fabsf(dy);
+    if (horiz) return dx < 0 ? "Mueva la pieza a la IZQUIERDA" : "Mueva la pieza a la DERECHA";
+    return dy < 0 ? "Mueva la pieza hacia ARRIBA" : "Mueva la pieza hacia ABAJO";
+}
+
+static void practica_reiniciar(void)
+{
+    s_prac_estado = P_ESPERA;
+    s_prac_n = 0;
+    memset(s_prac_ms, 0, sizeof(s_prac_ms));
+    ui_invalidate();
+}
+
+// Avanza la práctica (se llama desde ui_task).
+static void practica_paso(uint32_t now)
+{
+    static bool ok_ant = false;
+    int antes = s_prac_estado;
+    switch (s_prac_estado) {
+    case P_ESPERA:
+        if (s_pieza_presente) { s_prac_estado = P_CENTRANDO; s_prac_t0 = now; }
+        break;
+    case P_CENTRANDO:
+        if (!s_pieza_presente) { s_prac_estado = P_ESPERA; break; }
+        if (s_pos_ok) {
+            s_prac_ms[s_prac_n] = now - s_prac_t0;
+            s_prac_n++;
+            s_prac_estado = P_LOGRADO;
+        }
+        break;
+    case P_LOGRADO:
+        if (!s_pieza_presente) s_prac_estado = (s_prac_n >= PRAC_INTENTOS) ? P_FIN : P_ESPERA;
+        break;
+    default:
+        break;
+    }
+    // refrescar pista de dirección mientras se centra
+    static uint32_t t_ref = 0;
+    if (s_prac_estado == P_CENTRANDO && now - t_ref > 300) { t_ref = now; ui_invalidate(); }
+    if (antes != s_prac_estado || ok_ant != s_pos_ok) ui_invalidate();
+    ok_ant = s_pos_ok;
 }
 
 // Desde la tarea de la cámara: recorta el cuadro central y lo escala a 160x160.

@@ -386,11 +386,29 @@ static void camera_frame_cb(const uvc_host_frame_t *frame, void *user_ctx)
         uint16_t gx = overlay_x + (display_width - lado) / 2;
         uint16_t gy = overlay_y + (display_height - lado) / 2;
         esp_painter_draw_rect(painter, cur_frame_buf, lcd_frame_buffer_size, gx, gy, lado, lado, 6, col);
-        int cx = gx + lado / 2, cy = gy + lado / 2, rad = lado * 18 / 100;
+        int cx = gx + lado / 2, cy = gy + lado / 2, rad = lado * 255 / 1000;   // área ×2 respecto a 18 %
         for (int a = 0; a < 360; a += 2) {
             float ang = a * 3.14159265f / 180.0f;
             esp_painter_draw_point(painter, cur_frame_buf, lcd_frame_buffer_size,
                                    (uint16_t)(cx + rad * cosf(ang)), (uint16_t)(cy + rad * sinf(ang)), 2, col);
+        }
+        {   // Modo práctica: flecha desde la pieza hacia el centro
+            float fdx, fdy;
+            if (ui_flecha_practica(&fdx, &fdy)) {
+                int px0 = cx - (int)(fdx * lado), py0 = cy - (int)(fdy * lado);
+                float L = sqrtf(fdx * fdx + fdy * fdy);
+                if (L > 0.001f) {
+                    float ux = fdx / L, uy = fdy / L;
+                    int hx = cx - (int)(ux * 18), hy = cy - (int)(uy * 18);
+                    esp_painter_draw_line(painter, cur_frame_buf, lcd_frame_buffer_size, px0, py0, hx, hy, 6, 0xFF8000);
+                    // punta de flecha
+                    int ax = hx - (int)(ux * 22 - uy * 14), ay = hy - (int)(uy * 22 + ux * 14);
+                    int bx = hx - (int)(ux * 22 + uy * 14), by = hy - (int)(uy * 22 - ux * 14);
+                    esp_painter_draw_line(painter, cur_frame_buf, lcd_frame_buffer_size, hx, hy, ax, ay, 6, 0xFF8000);
+                    esp_painter_draw_line(painter, cur_frame_buf, lcd_frame_buffer_size, hx, hy, bx, by, 6, 0xFF8000);
+                    esp_painter_draw_point(painter, cur_frame_buf, lcd_frame_buffer_size, px0, py0, 7, 0xFF8000);
+                }
+            }
         }
         esp_painter_draw_line(painter, cur_frame_buf, lcd_frame_buffer_size, cx - 12, cy, cx + 12, cy, 2, col);
         esp_painter_draw_line(painter, cur_frame_buf, lcd_frame_buffer_size, cx, cy - 12, cx, cy + 12, 2, col);
