@@ -94,8 +94,24 @@ static bool s_ei_tiene_vacio = false;
 static volatile bool s_pos_ok = false;
 static volatile float s_pos_dist = 1.0f;   // distancia al centro / lado del recuadro
 static volatile float s_pos_area = 0.0f;   // fracción del recuadro con color crema
-#define POS_AREA_MIN   0.03f
-#define POS_DIST_MAX   0.20f   // ~80 % del radio del círculo guía (25.5 % del lado)
+// Calibrado con fotos reales: centrada d=0.10 a=0.09 · movida d=0.16 a=0.07 · vacío a=0.00
+#define POS_AREA_MIN   0.04f
+#define POS_DIST_MAX   0.17f   // entrar a "bien colocada" (perno dentro de ~2/3 del círculo)
+#define POS_DIST_SALIDA 0.20f  // para salir (histéresis: no parpadea en el borde)
+#define QUIETO_MOV     0.012f  // movimiento máx. entre cuadros para considerarla quieta
+#define QUIETO_CUADROS 15      // ~0.5 s a 30 fps
+static volatile bool s_pos_quieto = false;
+
+// ---- disparo por posición (modo AUTO): una inspección por pieza ----
+enum { T_ESPERA = 0, T_ANALIZANDO, T_RESULTADO, T_MOVIDA };
+static volatile int s_trig = T_ESPERA;
+static volatile bool s_trig_req = false;    // pedir el siguiente cuadro para el modelo
+static uint32_t s_trig_t0 = 0, s_trig_seq0 = 0;
+static int s_res_cls = CL_NINGUNA, s_res_idx = -1;
+static float s_res_conf = 0;
+static uint32_t s_n_ok = 0, s_n_ng = 0, s_n_inc = 0;
+static void disparo_paso(uint32_t now);
+#define MODO_DISPARO (s_modo == MODO_AUTO && !s_ei_tiene_vacio)
 static volatile float s_pos_cx = 0, s_pos_cy = 0;   // centro detectado, relativo al lado (-0.5..0.5)
 static volatile bool s_pieza_presente = false;
 
@@ -234,12 +250,22 @@ static void dibujar_ui(uint8_t *fb)
     } else if (s_modo == MODO_AUTO && !s_ei_tiene_vacio) {
         // Modelo sin clase "vacio": inspección directa cuadro a cuadro (sin ciclo)
         const char *txt; uint32_t bg;
+        char tb[64];
         if (!*s_cam_connected) { txt = "SIN CAMARA"; bg = 0x404040; }
+        else if (s_trig == T_ANALIZANDO) {
+            snprintf(tb, sizeof(tb), "ANALIZANDO... NO MUEVA (%lu s)",
+                     (unsigned long)(((uint32_t)(esp_timer_get_time() / 1000) - s_trig_t0) / 1000));
+            txt = tb; bg = 0x0050C8;
+        }
+        else if (s_trig == T_RESULTADO) {
+            if (s_res_conf < UMBRAL_CONF) { txt = "INCIERTO - RECOLOQUE"; bg = 0xB09000; }
+            else if (s_res_cls == CL_SOLD_OK) { txt = "SOLDADURA OK"; bg = 0x00A000; }
+            else if (s_res_cls == CL_SIN_SOLD) { txt = "SIN SOLDADURA"; bg = 0xC00000; }
+            else { txt = ei_label(s_res_idx); bg = 0x0050C8; }
+        }
+        else if (s_trig == T_MOVIDA) { txt = "PIEZA MOVIDA - CENTRE DE NUEVO"; bg = 0xE07000; }
         else if (!s_pos_ok) { txt = "COLOQUE LA PIEZA"; bg = 0xE07000; }
-        else if (s_ei_conf < UMBRAL_CONF) { txt = "INCIERTO"; bg = 0x404040; }
-        else if (s_ei_cls == CL_SOLD_OK) { txt = "SOLDADURA OK"; bg = 0x00A000; }
-        else if (s_ei_cls == CL_SIN_SOLD) { txt = "SIN SOLDADURA"; bg = 0xC00000; }
-        else { txt = ei_label(s_ei_idx); bg = 0x0050C8; }
+        else { txt = "MANTENGA LA PIEZA QUIETA"; bg = 0xB09000; }
         esp_painter_draw_fill_rect(s_painter, fb, FB_SIZE, 0, HEADER_H, BSP_LCD_H_RES, UI_BAND_H - HEADER_H, bg);
         texto_centrado(fb, 0, BSP_LCD_H_RES, HEADER_H + 6, &esp_painter_basic_font_48, 0xFFFFFF, bg, txt);
     } else {
@@ -286,9 +312,15 @@ static void dibujar_ui(uint8_t *fb)
                                     (suma / s_prac_n) <= 3000 ? 0x00E000 : 0xFFDD18, PANEL_BG, buf);
         }
     } else if (!cap) {
-        snprintf(buf, sizeof(buf), "OK: %lu", (unsigned long)fsm_c_ok());
+        bool disp = MODO_DISPARO;
+        snprintf(buf, sizeof(buf), "OK: %lu", (unsigned long)(disp ? s_n_ok : fsm_c_ok()));
         esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 4, &esp_painter_basic_font_48, 0x00E000, PANEL_BG, buf);
-        snprintf(buf, sizeof(buf), "NG: %lu", (unsigned long)fsm_c_ng());
+        if (disp) {
+            snprintf(buf, sizeof(buf), "Inciertas: %lu", (unsigned long)s_n_inc);
+            esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X + 196, CAM_Y + 20, &esp_painter_basic_font_16,
+                                    0xFFDD18, PANEL_BG, buf);
+        }
+        snprintf(buf, sizeof(buf), "NG: %lu", (unsigned long)(disp ? s_n_ng : fsm_c_ng()));
         esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 60, &esp_painter_basic_font_48, 0xFF3030, PANEL_BG, buf);
         esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 124, &esp_painter_basic_font_24,
                                 fsm_c_relay() ? 0x00E000 : 0xC0C0C0, PANEL_BG,
@@ -304,7 +336,8 @@ static void dibujar_ui(uint8_t *fb)
             esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 180, &esp_painter_basic_font_16,
                                     s_ei_conf >= UMBRAL_CONF ? 0x00E000 : 0xFFDD18, PANEL_BG, buf);
             if (sub[0] == 0) {
-                snprintf(buf, sizeof(buf), "Posicion: %s (d=%.2f a=%.2f)", s_pos_ok ? "OK" : "NO", s_pos_dist, s_pos_area);
+                snprintf(buf, sizeof(buf), "Posicion: %s%s (d=%.2f a=%.2f)", s_pos_ok ? "OK" : "NO",
+                         (s_pos_ok && s_pos_quieto) ? " quieta" : "", s_pos_dist, s_pos_area);
                 esp_painter_draw_string(s_painter, fb, FB_SIZE, PANEL_X, CAM_Y + 156, &esp_painter_basic_font_16,
                                         s_pos_ok ? 0x00E000 : 0xFF8000, PANEL_BG, buf);
             }
@@ -539,6 +572,8 @@ static void accion_touch(int acc)
     }
     if (acc == A_RESET) {
         fsm_c_reset();
+        s_n_ok = s_n_ng = s_n_inc = 0;
+        s_trig = T_ESPERA;
         ui_invalidate();
     } else if (acc >= CL_VACIO && acc <= CL_TAPA_MAL && s_modo == MODO_SIM) {
         s_sim_class = acc;
@@ -593,6 +628,7 @@ static void ui_task(void *arg)
         }
 
         if (s_modo == MODO_PRAC) practica_paso(now);
+        if (MODO_DISPARO) disparo_paso(now);
 
         // Ciclo
         if (s_modo == MODO_SIM && now - t_fsm >= 100) {
@@ -665,15 +701,20 @@ void ui_evaluar_posicion(const uint16_t *img, int w, int h, int stride)
     }
     float area = tot ? (float)n / tot : 0;
     float dist = 1.0f;
+    static int quietos = 0;
     if (n > 0) {
         float cx = (float)sx / n - lado / 2.0f, cy = (float)sy / n - lado / 2.0f;
         dist = sqrtf(cx * cx + cy * cy) / lado;
+        float mx = cx / lado - s_pos_cx, my = cy / lado - s_pos_cy;
+        quietos = (sqrtf(mx * mx + my * my) <= QUIETO_MOV) ? (quietos < QUIETO_CUADROS ? quietos + 1 : QUIETO_CUADROS) : 0;
         s_pos_cx = cx / lado;
         s_pos_cy = cy / lado;
+    } else {
+        quietos = 0;
     }
     s_pieza_presente = (area >= POS_AREA_MIN);
     static int buenos = 0;
-    bool ok = (area >= POS_AREA_MIN && dist <= POS_DIST_MAX);
+    bool ok = (area >= POS_AREA_MIN && dist <= (s_pos_ok ? POS_DIST_SALIDA : POS_DIST_MAX));
     buenos = ok ? (buenos < 3 ? buenos + 1 : 3) : 0;
     static int64_t t_log = 0;
     int64_t ahora = esp_timer_get_time();
@@ -685,7 +726,9 @@ void ui_evaluar_posicion(const uint16_t *img, int w, int h, int stride)
     s_pos_dist = dist;
     bool antes = s_pos_ok;
     s_pos_ok = (buenos >= 3);
-    if (antes != s_pos_ok) ui_invalidate();
+    bool q_antes = s_pos_quieto;
+    s_pos_quieto = (quietos >= QUIETO_CUADROS);
+    if (antes != s_pos_ok || q_antes != s_pos_quieto) ui_invalidate();
 }
 
 // Color del recuadro guía:
@@ -693,6 +736,15 @@ void ui_evaluar_posicion(const uint16_t *img, int w, int h, int stride)
 //  verde = inspección OK · rojo = defecto detectado
 uint32_t ui_color_guia(void)
 {
+    if (MODO_DISPARO) {
+        if (s_trig == T_RESULTADO) {
+            if (s_res_conf < UMBRAL_CONF) return 0xFFDD18;
+            if (s_res_cls == CL_SOLD_OK || s_res_cls == CL_TAPA_OK) return 0x00E000;
+            if (s_res_cls == CL_SIN_SOLD || s_res_cls == CL_TAPA_MAL) return 0xFF2020;
+            return 0xFFDD18;
+        }
+        return s_pos_ok ? 0xFFDD18 : 0xFF8000;
+    }
     if (!s_pos_ok) return 0xFF8000;
     if (s_modo == MODO_PRAC) return 0x00E000;
     if (s_modo == MODO_AUTO && s_ei_conf >= UMBRAL_CONF) {
@@ -762,10 +814,59 @@ static void practica_paso(uint32_t now)
     ok_ant = s_pos_ok;
 }
 
+// Modo AUTO con disparo por posición: una inspección por pieza colocada.
+static void disparo_paso(uint32_t now)
+{
+    int antes = s_trig;
+    static uint32_t t_aus = 0, t_ref = 0;
+    switch (s_trig) {
+    case T_ESPERA:
+        if (s_pos_ok && s_pos_quieto && !s_ei_busy && *s_cam_connected) {
+            s_trig_seq0 = s_ei_seq;
+            s_trig_t0 = now;
+            s_trig_req = true;
+            s_trig = T_ANALIZANDO;
+            ESP_LOGI(TAG, "disparo: pieza centrada (d=%.2f) -> analizando", s_pos_dist);
+        }
+        break;
+    case T_ANALIZANDO:
+        if (!s_pos_ok) {                  // la movieron o la quitaron: se descarta
+            s_trig_req = false;
+            s_trig = s_pieza_presente ? T_MOVIDA : T_ESPERA;
+            ESP_LOGW(TAG, "disparo: pieza movida durante el analisis, se descarta");
+        } else if (s_ei_seq != s_trig_seq0) {
+            s_res_cls = s_ei_cls; s_res_idx = s_ei_idx; s_res_conf = s_ei_conf;
+            if (s_res_conf < UMBRAL_CONF) s_n_inc++;
+            else if (s_res_cls == CL_SOLD_OK || s_res_cls == CL_TAPA_OK) s_n_ok++;
+            else s_n_ng++;
+            s_trig = T_RESULTADO;
+            t_aus = now;
+            ESP_LOGI(TAG, "disparo: resultado %s %.2f", ei_label(s_res_idx), s_res_conf);
+        } else if (now - t_ref >= 1000) {
+            t_ref = now; ui_invalidate();     // contador de segundos
+        }
+        break;
+    case T_RESULTADO:
+        // se queda fijo hasta que retiran la pieza (0.5 s sin pieza)
+        if (s_pieza_presente) t_aus = now;
+        else if (now - t_aus > 500) s_trig = T_ESPERA;
+        break;
+    case T_MOVIDA:
+        if (!s_pieza_presente) s_trig = T_ESPERA;
+        else if (s_pos_ok && s_pos_quieto) s_trig = T_ESPERA;   // vuelve a disparar al estar lista
+        break;
+    }
+    if (antes != s_trig) ui_invalidate();
+}
+
 // Desde la tarea de la cámara: recorta el cuadro central y lo escala a 160x160.
 void ui_on_decoded_frame(const uint16_t *img, int w, int h, int stride)
 {
     if (s_ei_in == NULL || s_ei_busy || s_modo != MODO_AUTO) return;
+    if (!s_ei_tiene_vacio) {            // modo disparo: solo el cuadro pedido
+        if (!s_trig_req) return;
+        s_trig_req = false;
+    }
     int lado = (w < h) ? w : h;
     int x0 = (w - lado) / 2, y0 = (h - lado) / 2;
     const int EW = ei_input_w(), EH = ei_input_h();
