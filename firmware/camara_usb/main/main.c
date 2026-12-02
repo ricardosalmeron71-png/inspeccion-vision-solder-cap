@@ -405,7 +405,7 @@ static void camera_frame_cb(const uvc_host_frame_t *frame, void *user_ctx)
         int64_t frame_interval = current_frame_time - last_frame_time;
         if (frame_interval > 0) {
             display_fps = 1000000 / frame_interval;
-            ESP_LOGI(TAG, "camera fps: %d %d*%d", display_fps, current_width, current_height);
+            ESP_LOGD(TAG, "camera fps: %d %d*%d", display_fps, current_width, current_height);
         }
     }
     last_frame_time = current_frame_time;

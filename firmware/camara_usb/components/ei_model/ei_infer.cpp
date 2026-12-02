@@ -12,6 +12,8 @@ static int get_data(size_t offset, size_t length, float *out)
     return 0;
 }
 
+extern "C" int ei_input_w(void) { return EI_CLASSIFIER_INPUT_WIDTH; }
+extern "C" int ei_input_h(void) { return EI_CLASSIFIER_INPUT_HEIGHT; }
 extern "C" int ei_label_count(void) { return EI_CLASSIFIER_LABEL_COUNT; }
 extern "C" const char *ei_label(int i)
 {

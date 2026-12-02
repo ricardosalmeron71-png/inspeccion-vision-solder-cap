@@ -556,13 +556,14 @@ void ui_on_decoded_frame(const uint16_t *img, int w, int h, int stride)
     if (s_ei_in == NULL || s_ei_busy || s_modo != MODO_AUTO) return;
     int lado = (w < h) ? w : h;
     int x0 = (w - lado) / 2, y0 = (h - lado) / 2;
-    for (int y = 0; y < EI_IN_H; y++) {
-        const uint16_t *fila = img + (size_t)(y0 + y * lado / EI_IN_H) * stride + x0;
-        for (int x = 0; x < EI_IN_W; x++) {
-            uint16_t p = fila[x * lado / EI_IN_W];
+    const int EW = ei_input_w(), EH = ei_input_h();
+    for (int y = 0; y < EH; y++) {
+        const uint16_t *fila = img + (size_t)(y0 + y * lado / EH) * stride + x0;
+        for (int x = 0; x < EW; x++) {
+            uint16_t p = fila[x * lado / EW];
             uint32_t r = (p >> 11) & 0x1F, g = (p >> 5) & 0x3F, b = p & 0x1F;
             r = (r << 3) | (r >> 2); g = (g << 2) | (g >> 4); b = (b << 3) | (b >> 2);
-            s_ei_in[y * EI_IN_W + x] = (r << 16) | (g << 8) | b;
+            s_ei_in[y * EW + x] = (r << 16) | (g << 8) | b;
         }
     }
     s_ei_busy = true;
@@ -576,7 +577,7 @@ static void ei_task(void *arg)
         if (strcmp(ei_label(i), "vacio") == 0) s_ei_tiene_vacio = true;
     }
     {   // Prueba de velocidad al arrancar (imagen gris, sin cámara)
-        for (int i = 0; i < EI_IN_W * EI_IN_H; i++) s_ei_in[i] = 0x808080;
+        for (int i = 0; i < ei_input_w() * ei_input_h(); i++) s_ei_in[i] = 0x808080;
         float c = 0; int ms = 0;
         int k = ei_classify_rgb888(s_ei_in, &c, &ms);
         ESP_LOGW(TAG, "PRUEBA DE VELOCIDAD: %d ms (resultado %s %.2f)", ms, k >= 0 ? ei_label(k) : "ERROR", c);
@@ -596,6 +597,7 @@ static void ei_task(void *arg)
             ESP_LOGE(TAG, "Error en la inferencia");
         }
         s_ei_busy = false;
+        vTaskDelay(pdMS_TO_TICKS(5));
     }
 }
 
@@ -615,6 +617,6 @@ void ui_init(esp_painter_handle_t painter, esp_lcd_panel_handle_t panel,
 #endif
     xTaskCreatePinnedToCore(ui_task, "ui_task", 8192, NULL, 4, NULL, 0);
     s_ei_sem = xSemaphoreCreateBinary();
-    s_ei_in = heap_caps_malloc(EI_IN_W * EI_IN_H * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
+    s_ei_in = heap_caps_malloc(ei_input_w() * ei_input_h() * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
     xTaskCreatePinnedToCore(ei_task, "ei_task", 16384, NULL, 6, NULL, 1); // núcleo 1 dedicado al modelo
 }
