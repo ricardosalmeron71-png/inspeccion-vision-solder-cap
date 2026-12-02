@@ -86,6 +86,11 @@ static volatile float s_ei_conf = 0;
 static volatile int s_ei_ms = 0;
 static volatile uint32_t s_ei_seq = 0;
 static bool s_ei_tiene_vacio = false;
+// Región que ve el modelo. 0 = cuadro central 480x480 (modelo v1, entrenado con foto completa).
+// 1 = solo el círculo interior (RECORTE_PX x RECORTE_PX alrededor del centro detectado).
+//     Requiere un modelo entrenado con fotos recortadas igual (docs/recortar_fotos.py).
+#define RECORTE_CENTRO 0
+#define RECORTE_PX     240
 #define UMBRAL_CONF 0.85f
 #define UMBRAL_NG   0.60f   // para rechazar basta menos certeza (rechazar de más es seguro)
 #define UMBRAL_OK   0.95f   // más estricto para aprobar: un falso OK es el error peligroso
@@ -878,8 +883,20 @@ void ui_on_decoded_frame(const uint16_t *img, int w, int h, int stride)
         if (!s_trig_req) return;
         s_trig_req = false;
     }
-    int lado = (w < h) ? w : h;
+#if RECORTE_CENTRO
+    // Solo el círculo interior (zona de soldadura), centrado donde se detectó la pieza.
+    int lado = RECORTE_PX;
+    int lg = ((w < h) ? w : h) * 8 / 10;                 // lado del recuadro guía
+    int cx = w / 2 + (int)(s_pos_cx * lg), cy = h / 2 + (int)(s_pos_cy * lg);
+    int x0 = cx - lado / 2, y0 = cy - lado / 2;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x0 + lado > w) x0 = w - lado;
+    if (y0 + lado > h) y0 = h - lado;
+#else
+    int lado = (w < h) ? w : h;                          // cuadro central completo (modelo v1)
     int x0 = (w - lado) / 2, y0 = (h - lado) / 2;
+#endif
     const int EW = ei_input_w(), EH = ei_input_h();
     for (int y = 0; y < EH; y++) {
         const uint16_t *fila = img + (size_t)(y0 + y * lado / EH) * stride + x0;

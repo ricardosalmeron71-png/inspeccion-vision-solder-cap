@@ -57,3 +57,17 @@ Las fotos quedan en `/fotos/` de la microSD como `clase.Lxx.dN.NNN.jpg`, en la m
 ## Recuadro guía (área del modelo)
 Edge Impulse con *Fit shortest axis* recorta la imagen de 640x480 a un cuadro central de 480x480 antes de clasificar. La pantalla dibuja ese cuadro en amarillo: la pieza debe quedar **dentro y centrada**. En la primera prueba, una foto `sin_sold` con la pieza pegada al borde salió como `sold_ok` con 94 % de confianza (falso OK). Las fotos guardadas en la microSD no llevan el recuadro.
 
+
+## Modelo enfocado en el círculo interior (recomendado para el modelo v2)
+
+El modelo v1 ve el cuadro central completo (480x480 → 160x160): el cuerpo dorado
+ocupa la mayor parte y la soldadura queda en ~50 px. Para el modelo v2:
+
+1. Capturar normal en MODO CAPTURA (fotos 640x480 completas).
+2. Recortar en la PC: `python tools/recortar_fotos.py fotos fotos_recortadas`
+   (240x240 alrededor del aislante, mismo método que la placa).
+3. Subir a Edge Impulse **las recortadas** y entrenar a 160x160.
+4. En la placa: `#define RECORTE_CENTRO 1` en `ui_demo.c`, la placa recorta igual
+   alrededor del centro detectado de la pieza.
+
+![recorte](img/recorte_circulo_interior.png)
