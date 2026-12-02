@@ -706,7 +706,7 @@ void ui_evaluar_posicion(const uint16_t *img, int w, int h, int stride)
             // solo dentro de un círculo central (evita brillos del cuerpo dorado en las orillas)
             int dx = x - lado / 2, dy = y - lado / 2;
             if (dx * dx + dy * dy > (lado * 4 / 10) * (lado * 4 / 10)) continue;
-            if (r > 170 && g > 150 && (r - b) >= 0 && (r - b) <= 90)   // tolera balance de blancos azulado { n++; sx += x; sy += y; }
+            if (r > 170 && g > 150 && (r - b) >= 0 && (r - b) <= 90) /* tolera balance de blancos azulado */ { n++; sx += x; sy += y; }
         }
     }
     float area = tot ? (float)n / tot : 0;
